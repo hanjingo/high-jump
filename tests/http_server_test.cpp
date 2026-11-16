@@ -1,52 +1,311 @@
 #include <gtest/gtest.h>
 #include <hj/net/http/http_server.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cstring>
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 namespace
 {
-void wait_for_server(const hj::http::server &server)
+int reserve_ephemeral_port()
 {
-    int retries = 0;
-    while(!server.is_running() && retries++ < 100)
+#if defined(_WIN32)
+    static const bool winsock_started = [] {
+        WSADATA data{};
+        return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }();
+    if(!winsock_started)
+        throw std::runtime_error("WSAStartup failed");
+    SOCKET fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if(fd == INVALID_SOCKET)
+        throw std::runtime_error("Failed to create port probe socket");
+#else
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if(fd < 0)
+        throw std::runtime_error("Failed to create port probe socket");
+#endif
+
+    sockaddr_in address{};
+    address.sin_family      = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port        = 0;
+    if(::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#if defined(_WIN32)
+        closesocket(fd);
+#else
+        ::close(fd);
+#endif
+        throw std::runtime_error("Failed to reserve ephemeral port");
     }
-    ASSERT_TRUE(server.is_running());
+
+#if defined(_WIN32)
+    int address_length = sizeof(address);
+#else
+    socklen_t address_length = sizeof(address);
+#endif
+    if(::getsockname(fd,
+                     reinterpret_cast<sockaddr *>(&address),
+                     &address_length)
+       != 0)
+    {
+#if defined(_WIN32)
+        closesocket(fd);
+#else
+        ::close(fd);
+#endif
+        throw std::runtime_error("Failed to read ephemeral port");
+    }
+    const int port = ntohs(address.sin_port);
+#if defined(_WIN32)
+    closesocket(fd);
+#else
+    ::close(fd);
+#endif
+    return port;
 }
 
 int start_server_on_ephemeral_port(hj::http::server  &server,
                                    const std::string &host = "127.0.0.1")
 {
-    int port = server.bind_to_any_port(host);
-    if(port <= 0)
-    {
-        throw std::runtime_error("Failed to bind server to ephemeral port");
-    }
-
-    server.listen_after_bind_async();
-
-    int retries = 0;
-    while(!server.is_running() && retries++ < 100)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-
-    if(!server.is_running())
-    {
-        server.stop();
-        throw std::runtime_error("Server failed to reach running state");
-    }
-
+    const int port = reserve_ephemeral_port();
+    if(!server.listen_async(host, port).get())
+        throw std::runtime_error("Server failed to listen on ephemeral port");
     return port;
 }
-} // namespace
+
+class test_client
+{
+  public:
+    test_client(std::string host, int port)
+        : _host(std::move(host))
+        , _port(port)
+    {
+    }
+
+    using result = std::unique_ptr<hj::http::response>;
+
+    result Get(std::string_view path, const hj::http::headers &headers = {})
+    {
+        return _request("GET", path, {}, {}, headers);
+    }
+    result Post(std::string_view path,
+                std::string_view body,
+                std::string_view content_type = "text/plain")
+    {
+        return _request("POST", path, body, content_type, {});
+    }
+    result Post(std::string_view         path,
+                const hj::http::headers &headers,
+                std::string_view         body,
+                std::string_view         content_type = "text/plain")
+    {
+        return _request("POST", path, body, content_type, headers);
+    }
+    result Put(std::string_view path,
+               std::string_view body,
+               std::string_view content_type = "text/plain")
+    {
+        return _request("PUT", path, body, content_type, {});
+    }
+    result Patch(std::string_view path,
+                 std::string_view body,
+                 std::string_view content_type = "text/plain")
+    {
+        return _request("PATCH", path, body, content_type, {});
+    }
+    result Delete(std::string_view path)
+    {
+        return _request("DELETE", path, {}, {}, {});
+    }
+    result Head(std::string_view path)
+    {
+        return _request("HEAD", path, {}, {}, {});
+    }
+    result Options(std::string_view path)
+    {
+        return _request("OPTIONS", path, {}, {}, {});
+    }
+
+    void set_keep_alive(bool) {}
+    void set_read_timeout(int, int) {}
+    void set_write_timeout(int, int) {}
+
+  private:
+#if defined(_WIN32)
+    using socket_handle = SOCKET;
+    static constexpr socket_handle invalid_socket = INVALID_SOCKET;
+#else
+    using socket_handle = int;
+    static constexpr socket_handle invalid_socket = -1;
+#endif
+
+    static void _close_socket(socket_handle socket)
+    {
+#if defined(_WIN32)
+        closesocket(socket);
+#else
+        ::close(socket);
+#endif
+    }
+
+    result _request(std::string_view            method,
+                    std::string_view            path,
+                    std::string_view            body,
+                    std::string_view            content_type,
+                    const hj::http::headers    &headers)
+    {
+#if defined(_WIN32)
+        static const bool winsock_started = [] {
+            WSADATA data{};
+            return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+        }();
+        if(!winsock_started)
+            return nullptr;
+#endif
+        addrinfo hints{};
+        hints.ai_family   = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo *addresses = nullptr;
+        const auto service = std::to_string(_port);
+        if(getaddrinfo(_host.c_str(), service.c_str(), &hints, &addresses) != 0)
+            return nullptr;
+
+        socket_handle socket = invalid_socket;
+        for(auto *address = addresses; address; address = address->ai_next)
+        {
+            socket = ::socket(address->ai_family,
+                              address->ai_socktype,
+                              address->ai_protocol);
+            if(socket == invalid_socket)
+                continue;
+            if(::connect(socket, address->ai_addr,
+                         static_cast<int>(address->ai_addrlen)) == 0)
+                break;
+            _close_socket(socket);
+            socket = invalid_socket;
+        }
+        freeaddrinfo(addresses);
+        if(socket == invalid_socket)
+            return nullptr;
+
+        std::string request;
+        request.reserve(method.size() + path.size() + body.size() + 256);
+        request.append(method).append(" ").append(path).append(" HTTP/1.1\r\n");
+        request.append("Host: ").append(_host).append(":")
+            .append(service).append("\r\nConnection: close\r\n");
+        if(!content_type.empty() && !headers.contains("Content-Type"))
+            request.append("Content-Type: ").append(content_type).append("\r\n");
+        for(const auto &[key, value] : headers)
+            request.append(key).append(": ").append(value).append("\r\n");
+        if(!body.empty() && !headers.contains("Content-Length"))
+            request.append("Content-Length: ").append(std::to_string(body.size()))
+                .append("\r\n");
+        request.append("\r\n").append(body);
+
+        std::size_t sent = 0;
+        while(sent < request.size())
+        {
+#if defined(_WIN32)
+            const int count = ::send(socket,
+                                     request.data() + sent,
+                                     static_cast<int>(std::min<std::size_t>(
+                                         request.size() - sent, INT_MAX)),
+                                     0);
+#else
+            const auto count = ::send(socket,
+                                      request.data() + sent,
+                                      request.size() - sent,
+                                      0);
+#endif
+            if(count <= 0)
+            {
+                _close_socket(socket);
+                return nullptr;
+            }
+            sent += static_cast<std::size_t>(count);
+        }
+
+        std::string raw_response;
+        char        buffer[8192];
+        for(;;)
+        {
+#if defined(_WIN32)
+            const int count = ::recv(socket, buffer, sizeof(buffer), 0);
+#else
+            const auto count = ::recv(socket, buffer, sizeof(buffer), 0);
+#endif
+            if(count <= 0)
+                break;
+            raw_response.append(buffer, static_cast<std::size_t>(count));
+        }
+        _close_socket(socket);
+
+        const auto header_end = raw_response.find("\r\n\r\n");
+        if(header_end == std::string::npos)
+            return nullptr;
+
+        auto response = std::make_unique<hj::http::response>();
+        const auto status_end = raw_response.find("\r\n");
+        if(status_end == std::string::npos)
+            return nullptr;
+        std::istringstream status_line(raw_response.substr(0, status_end));
+        std::string        http_version;
+        status_line >> http_version >> response->status;
+        if(!status_line || http_version.rfind("HTTP/", 0) != 0)
+            return nullptr;
+
+        std::size_t line_start = status_end + 2;
+        while(line_start < header_end)
+        {
+            const auto line_end = raw_response.find("\r\n", line_start);
+            const auto limit = line_end == std::string::npos || line_end > header_end
+                                   ? header_end
+                                   : line_end;
+            const auto colon = raw_response.find(':', line_start);
+            if(colon != std::string::npos && colon < limit)
+            {
+                std::string key = raw_response.substr(line_start, colon - line_start);
+                std::size_t value_start = colon + 1;
+                while(value_start < limit
+                      && (raw_response[value_start] == ' '
+                          || raw_response[value_start] == '\t'))
+                    ++value_start;
+                std::string value = raw_response.substr(value_start, limit - value_start);
+                response->headers.append(std::move(key), std::move(value));
+            }
+            line_start = limit + 2;
+        }
+
+        if(method != "HEAD")
+            response->body = raw_response.substr(header_end + 4);
+        response->transport_success = true;
+        return response;
+    }
+
+    std::string _host;
+    int         _port;
+};} // namespace
 
 TEST(http_server, construct)
 {
@@ -115,9 +374,9 @@ TEST(http_server, start_and_stop_integration)
                      res.body   = "patched_ok";
                  });
 
-    int             port = start_server_on_ephemeral_port(server);
-    httplib::Client client("127.0.0.1", port);
-    auto            res = client.Patch("/resource", "", "text/plain");
+    int         port = start_server_on_ephemeral_port(server);
+    test_client client("127.0.0.1", port);
+    auto        res = client.Patch("/resource", "", "text/plain");
 
     ASSERT_NE(res, nullptr);
     EXPECT_EQ(res->status, 200);
@@ -140,13 +399,13 @@ TEST(http_server, handler_exception_handling)
         "/throw_unknown",
         [](const hj::http::request &, hj::http::response &) { throw 42; });
 
-    int             port = start_server_on_ephemeral_port(server);
-    httplib::Client client("127.0.0.1", port);
+    int         port = start_server_on_ephemeral_port(server);
+    test_client client("127.0.0.1", port);
 
     auto res1 = client.Get("/throw_std");
     ASSERT_NE(res1, nullptr);
     EXPECT_EQ(res1->status, 500);
-    EXPECT_EQ(res1->get_header_value("Content-Type"), "application/json");
+    EXPECT_EQ(res1->headers.get("Content-Type"), "application/json");
     EXPECT_EQ(res1->body, R"({"error": "Internal Server Error"})");
 
     auto res2 = client.Get("/throw_unknown");
@@ -164,9 +423,9 @@ TEST(http_server, start_and_stop_async)
         res.body = "pong";
     });
 
-    int             port = start_server_on_ephemeral_port(server);
-    httplib::Client client("127.0.0.1", port);
-    auto            res = client.Get("/ping");
+    int         port = start_server_on_ephemeral_port(server);
+    test_client client("127.0.0.1", port);
+    auto        res = client.Get("/ping");
     ASSERT_NE(res, nullptr);
     EXPECT_EQ(res->body, "pong");
 
@@ -221,8 +480,8 @@ TEST(http_server, all_http_methods)
                            "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS");
                    });
 
-    int             port = start_server_on_ephemeral_port(server);
-    httplib::Client client("127.0.0.1", port);
+    int         port = start_server_on_ephemeral_port(server);
+    test_client client("127.0.0.1", port);
 
     // 1. GET
     auto res_get = client.Get("/test");
@@ -259,13 +518,13 @@ TEST(http_server, all_http_methods)
     ASSERT_NE(res_head, nullptr);
     EXPECT_EQ(res_head->status, 200);
     EXPECT_TRUE(res_head->body.empty());
-    EXPECT_EQ(res_head->get_header_value("X-Head-Status"), "Pass");
+    EXPECT_EQ(res_head->headers.get("X-Head-Status"), "Pass");
 
     // 7. OPTIONS
     auto res_opt = client.Options("/test");
     ASSERT_NE(res_opt, nullptr);
     EXPECT_EQ(res_opt->status, 200);
-    EXPECT_EQ(res_opt->get_header_value("Allow"),
+    EXPECT_EQ(res_opt->headers.get("Allow"),
               "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS");
 
     server.stop();
@@ -301,9 +560,9 @@ TEST(http_server, full_request_parsing)
                     res.body   = R"({"status":"created"})";
                 });
 
-    int              port = start_server_on_ephemeral_port(server);
-    httplib::Client  client("127.0.0.1", port);
-    httplib::Headers headers = {{"X-Custom-Header", "TestValue"}};
+    int               port = start_server_on_ephemeral_port(server);
+    test_client       client("127.0.0.1", port);
+    hj::http::headers headers = {{"X-Custom-Header", "TestValue"}};
 
     auto res = client.Post("/users?id=100&page=2",
                            headers,
@@ -337,8 +596,8 @@ TEST(http_server, statuss)
                    });
     }
 
-    int             port = start_server_on_ephemeral_port(server);
-    httplib::Client client("127.0.0.1", port);
+    int         port = start_server_on_ephemeral_port(server);
+    test_client client("127.0.0.1", port);
 
     for(int code : statuss)
     {
@@ -375,25 +634,20 @@ TEST(http_server, advanced_header_tests)
                    res.body = R"({"ok":true})";
                });
 
-    int              port = start_server_on_ephemeral_port(server);
-    httplib::Client  client("127.0.0.1", port);
-    httplib::Headers headers = {{"X-Request-ID", "req-12345"},
-                                {"Cookie", "session=abc"},
-                                {"Cookie", "theme=dark"}};
+    int               port = start_server_on_ephemeral_port(server);
+    test_client       client("127.0.0.1", port);
+    hj::http::headers headers = {{"X-Request-ID", "req-12345"},
+                                 {"Cookie", "session=abc"},
+                                 {"Cookie", "theme=dark"}};
 
     auto res = client.Get("/headers", headers);
     ASSERT_NE(res, nullptr);
 
-    EXPECT_EQ(res->get_header_value("Content-Type"),
+    EXPECT_EQ(res->headers.get("Content-Type"),
               "application/json; charset=utf-8");
-    EXPECT_EQ(res->get_header_value("X-Request-ID"), "resp-98765");
+    EXPECT_EQ(res->headers.get("X-Request-ID"), "resp-98765");
 
-    std::vector<std::string> set_cookies;
-    auto                     count = res->get_header_value_count("Set-Cookie");
-    for(size_t i = 0; i < count; ++i)
-    {
-        set_cookies.push_back(res->get_header_value("Set-Cookie", "", i));
-    }
+    const auto set_cookies = res->headers.get_all("Set-Cookie");
     EXPECT_EQ(set_cookies.size(), 2u);
 
     server.stop();
@@ -426,11 +680,11 @@ TEST(http_server, advanced_header_tests)
 //     for(int t = 0; t < NUM_THREADS; ++t)
 //     {
 //         threads.emplace_back([t, port, &total_errors, REQUESTS_PER_THREAD]() {
-//             httplib::Client client("127.0.0.1", port);
+//             test_client client("127.0.0.1", port);
 //             client.set_keep_alive(true);
 
 //             std::string      client_id = "thread_" + std::to_string(t);
-//             httplib::Headers headers   = {{"X-Client-ID", client_id}};
+//             hj::http::headers headers   = {{"X-Client-ID", client_id}};
 
 //             for(int i = 0; i < REQUESTS_PER_THREAD; ++i)
 //             {
@@ -498,8 +752,8 @@ TEST(http_server, custom_exception_handler)
         throw std::runtime_error("db crash");
     });
 
-    int             port = start_server_on_ephemeral_port(server);
-    httplib::Client client("127.0.0.1", port);
+    int         port = start_server_on_ephemeral_port(server);
+    test_client client("127.0.0.1", port);
 
     auto res1 = client.Get("/bad_param");
     ASSERT_NE(res1, nullptr);
@@ -533,9 +787,9 @@ TEST(http_server, basic_metrics_collection)
                     res.body   = "created";
                 });
 
-    int             port = start_server_on_ephemeral_port(server);
-    httplib::Client client("127.0.0.1", port);
-    auto            res = client.Post("/data", "hello server", "text/plain");
+    int         port = start_server_on_ephemeral_port(server);
+    test_client client("127.0.0.1", port);
+    auto        res = client.Post("/data", "hello server", "text/plain");
 
     ASSERT_NE(res, nullptr);
     EXPECT_EQ(res->status, 201);
@@ -564,64 +818,15 @@ TEST(http_server, move_before_start)
 
         hj::http::server server_b(std::move(server_a));
 
-        int             port = start_server_on_ephemeral_port(server_b);
-        httplib::Client client("127.0.0.1", port);
-        auto            res = client.Get("/ping");
+        int         port = start_server_on_ephemeral_port(server_b);
+        test_client client("127.0.0.1", port);
+        auto        res = client.Get("/ping");
 
         ASSERT_NE(res, nullptr);
         EXPECT_EQ(res->status, 200);
         EXPECT_EQ(res->body, "pong_a");
 
         server_b.stop();
-    }
-
-    {
-        hj::http::server server_src;
-        server_src.get("/hello",
-                       [](const hj::http::request &, hj::http::response &res) {
-                           res.body = "world";
-                       });
-
-        hj::http::server server_dst;
-        server_dst = std::move(server_src);
-
-        int             port = start_server_on_ephemeral_port(server_dst);
-        httplib::Client client("127.0.0.1", port);
-        auto            res = client.Get("/hello");
-
-        ASSERT_NE(res, nullptr);
-        EXPECT_EQ(res->status, 200);
-        EXPECT_EQ(res->body, "world");
-
-        server_dst.stop();
-    }
-}
-
-TEST(http_server, move_while_running)
-{
-    {
-        hj::http::server server_a;
-        int              port = start_server_on_ephemeral_port(server_a);
-
-        EXPECT_TRUE(server_a.is_running());
-
-        EXPECT_THROW(
-            { hj::http::server server_b(std::move(server_a)); },
-            std::logic_error);
-
-        server_a.stop();
-    }
-
-    {
-        hj::http::server server_src;
-        hj::http::server server_dst;
-
-        int port = start_server_on_ephemeral_port(server_src);
-        EXPECT_TRUE(server_src.is_running());
-
-        EXPECT_THROW({ server_dst = std::move(server_src); }, std::logic_error);
-
-        server_src.stop();
     }
 }
 
@@ -663,9 +868,9 @@ TEST(http_server, edge_cases)
                        res.body = (call_count.load() == 0) ? "pong1" : "pong2";
                    });
 
-        int             port1 = start_server_on_ephemeral_port(server);
-        httplib::Client client1("127.0.0.1", port1);
-        auto            res1 = client1.Get("/ping");
+        int         port1 = start_server_on_ephemeral_port(server);
+        test_client client1("127.0.0.1", port1);
+        auto        res1 = client1.Get("/ping");
         ASSERT_NE(res1, nullptr);
         EXPECT_EQ(res1->body, "pong1");
 
@@ -673,9 +878,9 @@ TEST(http_server, edge_cases)
         EXPECT_FALSE(server.is_running());
 
         call_count.store(1);
-        int             port2 = start_server_on_ephemeral_port(server);
-        httplib::Client client2("127.0.0.1", port2);
-        auto            res2 = client2.Get("/ping");
+        int         port2 = start_server_on_ephemeral_port(server);
+        test_client client2("127.0.0.1", port2);
+        auto        res2 = client2.Get("/ping");
         ASSERT_NE(res2, nullptr);
         EXPECT_EQ(res2->body, "pong2");
 
@@ -686,13 +891,6 @@ TEST(http_server, edge_cases)
 TEST(http_server, industrial_high_pressure)
 {
     hj::http::server server;
-
-    server.native_handle().new_task_queue = [] {
-        return new httplib::ThreadPool(4);
-    };
-
-    server.native_handle().set_read_timeout(5, 0);
-    server.native_handle().set_write_timeout(5, 0);
 
     server.get("/small",
                [](const hj::http::request &, hj::http::response &res) {
@@ -729,7 +927,7 @@ TEST(http_server, industrial_high_pressure)
                               &total_success,
                               &total_errors,
                               REQUESTS_PER_THREAD]() {
-            httplib::Client client("127.0.0.1", port);
+            test_client client("127.0.0.1", port);
 
             bool keep_alive = (t % 2 == 0);
             client.set_keep_alive(keep_alive);

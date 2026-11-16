@@ -19,74 +19,28 @@
 #ifndef HTTP_SERVER_HPP
 #define HTTP_SERVER_HPP
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#endif
-
-#ifdef HJ_ENABLE_HTTPS
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#endif
-#endif
-
 #include <hj/net/http/http_header.hpp>
 
-#include <httplib.h>
+#include <uwebsockets/App.h>
 
+#include <atomic>
 #include <exception>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
-#include <utility>
+#include <vector>
 
 namespace hj::http
 {
 
-/**
- * @brief HTTP Server wrapper based on cpp-httplib.
- * 
- * @note Lifecycle & Thread Safety Policy:
- * Server configuration (registering routes via get(), post(), route(), 
- * and setting handlers like set_exception_handler(), set_metrics_handler()) 
- * is NOT thread-safe. All configurations MUST be completed prior to calling 
- * listen() or listen_async().
- * 
- * Once the server enters the RUNNING state, route mutation and configuration 
- * modification are strictly prohibited to prevent data races and undefined behavior.
- * 
- * Lifecycle State Machine:
- *   [ CONFIGURATION ] -> ( listen() / listen_async() ) -> [ RUNNING ]
- */
 class server
 {
-  private:
-    struct route_entry
-    {
-        handler get_handler;
-        handler head_handler;
-    };
-
-    using route_ptr = std::shared_ptr<route_entry>;
-
-  public:
-    using raw_server   = httplib::Server;
-    using raw_handler  = httplib::Server::Handler;
-    using raw_response = httplib::Response;
-
   public:
     server()
-        : _server(std::make_unique<raw_server>())
-        , _exception_handler(_default_exception_handler)
+        : _exception_handler(_default_exception_handler)
     {
     }
 
@@ -95,237 +49,186 @@ class server
     server(const server &)            = delete;
     server &operator=(const server &) = delete;
 
-    server(server &&other)
+    server(server &&other) noexcept
     {
         if(other.is_running())
-            throw std::logic_error("Cannot move server while it is running");
-
-        _server            = std::move(other._server);
-        _worker_thread     = std::move(other._worker_thread);
+            stop();
+        _routes            = std::move(other._routes);
         _exception_handler = std::move(other._exception_handler);
         _metrics_handler   = std::move(other._metrics_handler);
-        _routes            = std::move(other._routes);
     }
 
-    server &operator=(server &&other)
-    {
-        if(this != &other)
-        {
-            stop();
-            if(other.is_running())
-                throw std::logic_error(
-                    "Cannot move server while source is running");
-
-            _server            = std::move(other._server);
-            _worker_thread     = std::move(other._worker_thread);
-            _exception_handler = std::move(other._exception_handler);
-            _metrics_handler   = std::move(other._metrics_handler);
-            _routes            = std::move(other._routes);
-        }
-
-        return *this;
-    }
-
-    server &set_exception_handler(exception_handler handler)
+    server &set_exception_handler(exception_handler h)
     {
         if(is_running())
-        {
             throw std::logic_error(
                 "Cannot change exception_handler while server is running");
-        }
-
-        if(handler)
-        {
-            _exception_handler = std::move(handler);
-        }
-
+        if(h)
+            _exception_handler = std::move(h);
         return *this;
     }
 
-    server &set_metrics_handler(server_metrics_handler handler)
+    server &set_metrics_handler(server_metrics_handler h)
     {
-        if(handler)
-        {
-            _metrics_handler = std::move(handler);
-        }
-
+        if(h)
+            _metrics_handler = std::move(h);
         return *this;
     }
 
-    server &route(method m, std::string_view pattern, handler handler)
+    server &route(method m, std::string_view pattern, handler h)
     {
         if(is_running())
-        {
             throw std::logic_error(
                 "Cannot mutate routes while server is running");
-        }
-
-        if(pattern.empty() || !handler)
-        {
+        if(pattern.empty() || !h)
             return *this;
-        }
 
-        const std::string pattern_str(pattern);
-
-        switch(m)
-        {
-            case method::get:
-                _register_get_handler(pattern_str, std::move(handler));
-                break;
-
-            case method::head:
-                _register_head_handler(pattern_str, std::move(handler));
-                break;
-
-            case method::post:
-                _server->Post(pattern_str,
-                              _make_adapter(method::post, std::move(handler)));
-                break;
-
-            case method::put:
-                _server->Put(pattern_str,
-                             _make_adapter(method::put, std::move(handler)));
-                break;
-
-            case method::patch:
-                _server->Patch(
-                    pattern_str,
-                    _make_adapter(method::patch, std::move(handler)));
-                break;
-
-            case method::del:
-                _server->Delete(pattern_str,
-                                _make_adapter(method::del, std::move(handler)));
-                break;
-
-            case method::options:
-                _server->Options(
-                    pattern_str,
-                    _make_adapter(method::options, std::move(handler)));
-                break;
-        }
-
+        _routes.push_back({m, std::string(pattern), std::move(h)});
         return *this;
     }
 
-    server &get(std::string_view pattern, handler handler)
+    server &get(std::string_view p, handler h)
     {
-        return route(method::get, pattern, std::move(handler));
+        return route(method::get, p, std::move(h));
     }
-
-    server &post(std::string_view pattern, handler handler)
+    server &post(std::string_view p, handler h)
     {
-        return route(method::post, pattern, std::move(handler));
+        return route(method::post, p, std::move(h));
     }
-
-    server &put(std::string_view pattern, handler handler)
+    server &put(std::string_view p, handler h)
     {
-        return route(method::put, pattern, std::move(handler));
+        return route(method::put, p, std::move(h));
     }
-
-    server &patch(std::string_view pattern, handler handler)
+    server &patch(std::string_view p, handler h)
     {
-        return route(method::patch, pattern, std::move(handler));
+        return route(method::patch, p, std::move(h));
     }
-
-    server &del(std::string_view pattern, handler handler)
+    server &del(std::string_view p, handler h)
     {
-        return route(method::del, pattern, std::move(handler));
+        return route(method::del, p, std::move(h));
     }
-
-    server &head(std::string_view pattern, handler handler)
+    server &head(std::string_view p, handler h)
     {
-        return route(method::head, pattern, std::move(handler));
+        return route(method::head, p, std::move(h));
     }
-
-    server &options(std::string_view pattern, handler handler)
+    server &options(std::string_view p, handler h)
     {
-        return route(method::options, pattern, std::move(handler));
-    }
-
-    int bind_to_any_port(const std::string &host         = "127.0.0.1",
-                         int                socket_flags = 0)
-    {
-        return _server ? _server->bind_to_any_port(host, socket_flags) : -1;
+        return route(method::options, p, std::move(h));
     }
 
     bool listen(const std::string &host, int port)
     {
-        return _server ? _server->listen(host, port) : false;
+        auto fut = listen_async(host, port);
+        return fut.get();
     }
 
     std::future<bool> listen_async(const std::string &host, int port)
     {
-        if(!_server)
-        {
-            std::promise<bool> promise;
-            promise.set_value(false);
-            return promise.get_future();
-        }
-
-        if(_server->is_running())
-        {
-            throw std::logic_error(
-                "Cannot start server while it is already running");
-        }
-
-        if(_worker_thread.joinable())
-        {
-            throw std::logic_error(
-                "Cannot start server while worker thread is running");
-        }
+        if(is_running())
+            throw std::logic_error("Server is already running");
 
         auto promise = std::make_shared<std::promise<bool>>();
         auto future  = promise->get_future();
 
+        _running.store(true);
         _worker_thread = std::thread([this, host, port, promise]() {
-            const bool ret = _server->listen(host, port);
+            uWS::App app;
 
-            try
+            // 注册所有路由
+            for(const auto &route : _routes)
             {
-                promise->set_value(ret);
+                auto route_handler = [this, h = route.h, m = route.m](
+                                         uWS::HttpResponse<false> *res,
+                                         uWS::HttpRequest         *req) {
+                    auto req_data    = std::make_shared<request>();
+                    req_data->method = m;
+                    req_data->path   = std::string(req->getUrl());
+                    req_data->client_ip =
+                        std::string(res->getRemoteAddressAsText());
+
+                    // 解析 Headers
+                    for(auto header : *req)
+                    {
+                        std::string k(header.first);
+                        std::string v(header.second);
+                        req_data->headers.append(k, v);
+                        if(case_insensitive_equal{}(k, "content-type"))
+                            req_data->content_type = v;
+                    }
+
+                    // 监听链接异常终止
+                    auto aborted = std::make_shared<bool>(false);
+                    res->onAborted([aborted]() { *aborted = true; });
+
+                    const auto content_length = req->getHeader("content-length");
+                    const auto transfer_encoding =
+                        req->getHeader("transfer-encoding");
+                    if(content_length.empty() && transfer_encoding.empty())
+                    {
+                        _invoke_handler(res, *req_data, h);
+                        return;
+                    }
+
+                    // 读取请求 Body
+                    auto body_buffer = std::make_shared<std::string>();
+                    res->onData([this, res, req_data, body_buffer, aborted, h](
+                                    std::string_view chunk,
+                                    bool             is_last) {
+                        if(*aborted)
+                            return;
+                        body_buffer->append(chunk.data(), chunk.size());
+
+                        if(is_last)
+                        {
+                            req_data->body = std::move(*body_buffer);
+                            _invoke_handler(res, *req_data, h);
+                        }
+                    });
+                };
+
+                switch(route.m)
+                {
+                    case method::get:
+                        app.get(route.pattern, route_handler);
+                        break;
+                    case method::post:
+                        app.post(route.pattern, route_handler);
+                        break;
+                    case method::put:
+                        app.put(route.pattern, route_handler);
+                        break;
+                    case method::patch:
+                        app.patch(route.pattern, route_handler);
+                        break;
+                    case method::del:
+                        app.del(route.pattern, route_handler);
+                        break;
+                    case method::head:
+                        app.head(route.pattern, route_handler);
+                        break;
+                    case method::options:
+                        app.options(route.pattern, route_handler);
+                        break;
+                }
             }
-            catch(const std::future_error &)
+
+            app.listen(host,
+                       port,
+                       [this, promise, host, port](auto *listen_socket) {
+                           if(listen_socket)
+                           {
+                               _listen_socket = listen_socket;
+                               promise->set_value(true);
+                           } else
+                           {
+                               _running.store(false);
+                               promise->set_value(false);
+                           }
+                       });
+
+            if(_running.load())
             {
-            }
-        });
-
-        return future;
-    }
-
-    std::future<bool> listen_after_bind_async()
-    {
-        if(!_server)
-        {
-            std::promise<bool> promise;
-            promise.set_value(false);
-            return promise.get_future();
-        }
-
-        if(_server->is_running())
-        {
-            throw std::logic_error(
-                "Cannot start server while it is already running");
-        }
-
-        if(_worker_thread.joinable())
-        {
-            throw std::logic_error(
-                "Cannot start server while worker thread is running");
-        }
-
-        auto promise = std::make_shared<std::promise<bool>>();
-        auto future  = promise->get_future();
-
-        _worker_thread = std::thread([this, promise]() {
-            const bool ret = _server->listen_after_bind();
-
-            try
-            {
-                promise->set_value(ret);
-            }
-            catch(const std::future_error &)
-            {
+                app.run();
             }
         });
 
@@ -334,585 +237,50 @@ class server
 
     void stop()
     {
-        if(_server)
-            _server->stop();
-
-        if(_worker_thread.joinable())
-            _worker_thread.join();
+        if(_running.exchange(false))
+        {
+            if(_listen_socket)
+            {
+                us_listen_socket_close(0, _listen_socket);
+                _listen_socket = nullptr;
+            }
+            if(_worker_thread.joinable())
+            {
+                _worker_thread.join();
+            }
+        }
     }
 
-    bool is_running() const { return _server ? _server->is_running() : false; }
-
-    raw_server &native_handle() noexcept { return *_server; }
-
-    const raw_server &native_handle() const noexcept { return *_server; }
+    bool is_running() const { return _running.load(); }
 
   private:
-    static void _default_exception_handler(const request &,
-                                           response          &resp,
-                                           std::exception_ptr ep)
+    struct route_info
     {
-        resp.status = 500;
-        resp.headers.set("Content-Type", "application/json");
-
-        resp.body = R"({"error": "Internal Server Error"})";
-    }
-
-    route_ptr _get_or_create_route(const std::string &pattern)
-    {
-        auto it = _routes.find(pattern);
-
-        if(it != _routes.end())
-        {
-            return it->second;
-        }
-
-        auto entry = std::make_shared<route_entry>();
-        _routes.emplace(pattern, entry);
-
-        return entry;
-    }
-
-    void _register_get_handler(const std::string &pattern, handler handler)
-    {
-        auto entry = _get_or_create_route(pattern);
-
-        const bool first_registration =
-            !entry->get_handler && !entry->head_handler;
-
-        entry->get_handler = std::move(handler);
-
-        if(first_registration)
-        {
-            _server->Get(pattern, _make_get_head_adapter(entry));
-        }
-    }
-
-    void _register_head_handler(const std::string &pattern, handler handler)
-    {
-        auto entry = _get_or_create_route(pattern);
-
-        const bool first_registration =
-            !entry->get_handler && !entry->head_handler;
-
-        entry->head_handler = std::move(handler);
-
-        if(first_registration)
-        {
-            _server->Get(pattern, _make_get_head_adapter(entry));
-        }
-    }
-
-    raw_handler _make_get_head_adapter(const route_ptr &entry)
-    {
-        return [this, entry](const httplib::Request &raw_req,
-                             raw_response           &raw_resp) {
-            request req = detail::parse_httplib_request(raw_req);
-
-            handler *handler = nullptr;
-
-            if(req.method == method::head)
-            {
-                if(entry->head_handler)
-                    handler = &entry->head_handler;
-                else if(entry->get_handler)
-                    handler = &entry->get_handler;
-            } else if(req.method == method::get)
-            {
-                if(entry->get_handler)
-                    handler = &entry->get_handler;
-            }
-
-            if(!handler || !(*handler))
-            {
-                raw_resp.status = 405;
-                raw_resp.set_header("Allow", "GET, HEAD");
-                return;
-            }
-
-            _invoke_handler(req, raw_resp, *handler);
-        };
-    }
-
-    raw_handler _make_adapter(method expected_method, handler handler)
-    {
-        return [this, expected_method, handler = std::move(handler)](
-                   const httplib::Request &raw_req,
-                   raw_response           &raw_resp) {
-            request req = detail::parse_httplib_request(raw_req);
-
-            if(req.method != expected_method)
-            {
-                raw_resp.status = 405;
-                raw_resp.set_header(
-                    "Allow",
-                    std::string(detail::to_string(expected_method)));
-                return;
-            }
-
-            _invoke_handler(req, raw_resp, handler);
-        };
-    }
-
-    void _invoke_handler(const request &req,
-                         raw_response  &raw_resp,
-                         const handler &handler)
-    {
-        auto     start_time = std::chrono::steady_clock::now();
-        response resp;
-        resp.status = 200;
-        try
-        {
-            handler(req, resp);
-        }
-        catch(...)
-        {
-            resp.status = 500;
-            if(_exception_handler)
-            {
-                try
-                {
-                    _exception_handler(req, resp, std::current_exception());
-                }
-                catch(...)
-                {
-                    _default_exception_handler(req,
-                                               resp,
-                                               std::current_exception());
-                }
-            } else
-            {
-                _default_exception_handler(req, resp, std::current_exception());
-            }
-        }
-
-        detail::apply_response(resp, raw_resp);
-
-        auto end_time = std::chrono::steady_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-            end_time - start_time);
-
-        if(_metrics_handler)
-        {
-            server_metrics metrics;
-            metrics.method              = req.method;
-            metrics.path                = req.path;
-            metrics.status              = resp.status != 0 ? resp.status : 200;
-            metrics.latency             = duration;
-            metrics.request_body_bytes  = req.body.size();
-            metrics.response_body_bytes = resp.body.size();
-            metrics.client_ip           = req.client_ip;
-
-            try
-            {
-                _metrics_handler(metrics);
-            }
-            catch(...)
-            {
-            }
-        }
-    }
-
-  private:
-    std::unique_ptr<raw_server> _server;
-
-    std::thread _worker_thread;
-
-    exception_handler      _exception_handler;
-    server_metrics_handler _metrics_handler;
-
-    std::unordered_map<std::string, route_ptr> _routes;
-};
-
-
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-
-/**
- * @brief HTTP Server wrapper based on cpp-httplib.
- * 
- * @note Lifecycle & Thread Safety Policy:
- * Server configuration (registering routes via get(), post(), route(), 
- * and setting handlers like set_exception_handler(), set_metrics_handler()) 
- * is NOT thread-safe. All configurations MUST be completed prior to calling 
- * listen() or listen_async().
- * 
- * Once the server enters the RUNNING state, route mutation and configuration 
- * modification are strictly prohibited to prevent data races and undefined behavior.
- * 
- * Lifecycle State Machine:
- *   [ CONFIGURATION ] -> ( listen() / listen_async() ) -> [ RUNNING ]
- */
-class http_ssl_server
-{
-  private:
-    struct route_entry
-    {
-        handler get_handler;
-        handler head_handler;
+        method      m;
+        std::string pattern;
+        handler     h;
     };
 
-    using route_ptr = std::shared_ptr<route_entry>;
-
-  public:
-    http_ssl_server(const char *cert_path, const char *private_key_path)
-        : _server(
-              std::make_unique<httplib::SSLServer>(cert_path, private_key_path))
-        , _exception_handler(_default_exception_handler)
-    {
-        if(!_server || !_server->is_valid())
-        {
-            throw std::runtime_error("Failed to initialize SSLServer: invalid "
-                                     "certificate or private key ("
-                                     + std::string(cert_path) + ", "
-                                     + std::string(private_key_path) + ")");
-        }
-    }
-
-    explicit http_ssl_server(const ssl_config &cfg)
-        : _server(std::make_unique<httplib::SSLServer>(
-              cfg.cert_path.c_str(), cfg.private_key_path.c_str()))
-        , _exception_handler(_default_exception_handler)
-    {
-        if(!_server || !_server->is_valid())
-        {
-            throw std::runtime_error("Failed to initialize SSLServer: invalid "
-                                     "cert_path or private_key_path");
-        }
-
-        _apply_ssl_config(cfg);
-    }
-
-    ~http_ssl_server() { stop(); }
-
-    http_ssl_server(const http_ssl_server &)            = delete;
-    http_ssl_server &operator=(const http_ssl_server &) = delete;
-
-    http_ssl_server(http_ssl_server &&other)
-    {
-        if(other.is_running())
-            throw std::logic_error(
-                "Cannot move http_ssl_server while it is running");
-
-        _server            = std::move(other._server);
-        _worker_thread     = std::move(other._worker_thread);
-        _exception_handler = std::move(other._exception_handler);
-        _metrics_handler   = std::move(other._metrics_handler);
-        _routes            = std::move(other._routes);
-    }
-
-    http_ssl_server &operator=(http_ssl_server &&other)
-    {
-        if(this != &other)
-        {
-            stop();
-
-            if(other.is_running())
-                throw std::logic_error(
-                    "Cannot move http_ssl_server while source is running");
-
-            _server            = std::move(other._server);
-            _worker_thread     = std::move(other._worker_thread);
-            _exception_handler = std::move(other._exception_handler);
-            _metrics_handler   = std::move(other._metrics_handler);
-            _routes            = std::move(other._routes);
-        }
-
-        return *this;
-    }
-
-    http_ssl_server &set_exception_handler(exception_handler handler)
-    {
-        if(is_running())
-            throw std::logic_error(
-                "Cannot change exception_handler while server is running");
-
-        if(handler)
-            _exception_handler = std::move(handler);
-
-        return *this;
-    }
-
-    http_ssl_server &set_metrics_handler(server_metrics_handler handler)
-    {
-        if(handler)
-            _metrics_handler = std::move(handler);
-
-        return *this;
-    }
-
-    http_ssl_server &route(method m, std::string_view pattern, handler handler)
-    {
-        if(is_running())
-            throw std::logic_error(
-                "Cannot mutate routes while server is running");
-
-        if(pattern.empty() || !handler)
-            return *this;
-
-        const std::string pattern_str(pattern);
-        switch(m)
-        {
-            case method::get:
-                _register_get_handler(pattern_str, std::move(handler));
-                break;
-
-            case method::head:
-                _register_head_handler(pattern_str, std::move(handler));
-                break;
-
-            case method::post:
-                _server->Post(pattern_str,
-                              _make_adapter(method::post, std::move(handler)));
-                break;
-
-            case method::put:
-                _server->Put(pattern_str,
-                             _make_adapter(method::put, std::move(handler)));
-                break;
-
-            case method::patch:
-                _server->Patch(
-                    pattern_str,
-                    _make_adapter(method::patch, std::move(handler)));
-                break;
-
-            case method::del:
-                _server->Delete(pattern_str,
-                                _make_adapter(method::del, std::move(handler)));
-                break;
-
-            case method::options:
-                _server->Options(
-                    pattern_str,
-                    _make_adapter(method::options, std::move(handler)));
-                break;
-        }
-
-        return *this;
-    }
-
-    http_ssl_server &get(std::string_view pattern, handler handler)
-    {
-        return route(method::get, pattern, std::move(handler));
-    }
-
-    http_ssl_server &post(std::string_view pattern, handler handler)
-    {
-        return route(method::post, pattern, std::move(handler));
-    }
-
-    http_ssl_server &put(std::string_view pattern, handler handler)
-    {
-        return route(method::put, pattern, std::move(handler));
-    }
-
-    http_ssl_server &patch(std::string_view pattern, handler handler)
-    {
-        return route(method::patch, pattern, std::move(handler));
-    }
-
-    http_ssl_server &del(std::string_view pattern, handler handler)
-    {
-        return route(method::del, pattern, std::move(handler));
-    }
-
-    http_ssl_server &head(std::string_view pattern, handler handler)
-    {
-        return route(method::head, pattern, std::move(handler));
-    }
-
-    http_ssl_server &options(std::string_view pattern, handler handler)
-    {
-        return route(method::options, pattern, std::move(handler));
-    }
-
-    int bind_to_any_port(const std::string &host         = "127.0.0.1",
-                         int                socket_flags = 0)
-    {
-        return _server ? _server->bind_to_any_port(host, socket_flags) : -1;
-    }
-
-    bool listen(const std::string &host, int port)
-    {
-        return _server ? _server->listen(host, port) : false;
-    }
-
-    std::future<bool> listen_async(const std::string &host, int port)
-    {
-        stop();
-
-        auto promise = std::make_shared<std::promise<bool>>();
-        auto fut     = promise->get_future();
-
-        _worker_thread = std::thread([this, host, port, promise]() {
-            bool ret = _server ? _server->listen(host, port) : false;
-
-            try
-            {
-                promise->set_value(ret);
-            }
-            catch(const std::future_error &)
-            {
-            }
-        });
-
-        return fut;
-    }
-
-    std::future<bool> listen_after_bind_async()
-    {
-        stop();
-
-        auto promise = std::make_shared<std::promise<bool>>();
-        auto fut     = promise->get_future();
-
-        _worker_thread = std::thread([this, promise]() {
-            bool ret = _server ? _server->listen_after_bind() : false;
-
-            try
-            {
-                promise->set_value(ret);
-            }
-            catch(const std::future_error &)
-            {
-                // ignore
-            }
-        });
-
-        return fut;
-    }
-
-    void stop()
-    {
-        if(_server)
-            _server->stop();
-
-        if(_worker_thread.joinable())
-            _worker_thread.join();
-    }
-
-    bool is_running() const { return _server ? _server->is_running() : false; }
-
-    httplib::SSLServer &native_handle() noexcept { return *_server; }
-
-    const httplib::SSLServer &native_handle() const noexcept
-    {
-        return *_server;
-    }
-
-    SSL_CTX *ssl_context() noexcept
-    {
-        return _server ? static_cast<SSL_CTX *>(_server->tls_context())
-                       : nullptr;
-    }
-
-  private:
     static void _default_exception_handler(const request &,
-                                           response          &resp,
-                                           std::exception_ptr ep)
+                                           response &resp,
+                                           std::exception_ptr)
     {
         resp.status = 500;
         resp.headers.set("Content-Type", "application/json");
         resp.body = R"({"error": "Internal Server Error"})";
     }
 
-    route_ptr _get_or_create_route(const std::string &pattern)
-    {
-        auto it = _routes.find(pattern);
-
-        if(it != _routes.end())
-            return it->second;
-
-        auto entry = std::make_shared<route_entry>();
-        _routes.emplace(pattern, entry);
-        return entry;
-    }
-
-    void _register_get_handler(const std::string &pattern, handler handler)
-    {
-        auto       entry = _get_or_create_route(pattern);
-        const bool first_registration =
-            !entry->get_handler && !entry->head_handler;
-        entry->get_handler = std::move(handler);
-        if(first_registration)
-            _server->Get(pattern, _make_get_head_adapter(entry));
-    }
-
-    void _register_head_handler(const std::string &pattern, handler handler)
-    {
-        auto entry = _get_or_create_route(pattern);
-
-        const bool first_registration =
-            !entry->get_handler && !entry->head_handler;
-
-        entry->head_handler = std::move(handler);
-
-        if(first_registration)
-            _server->Get(pattern, _make_get_head_adapter(entry));
-    }
-
-    httplib::SSLServer::Handler _make_get_head_adapter(const route_ptr &entry)
-    {
-        return [this, entry](const httplib::Request &raw_req,
-                             raw_response           &raw_resp) {
-            request req = detail::parse_httplib_request(raw_req);
-
-            handler *handler = nullptr;
-
-            if(req.method == method::head)
-            {
-                if(entry->head_handler)
-                    handler = &entry->head_handler;
-                else if(entry->get_handler)
-                    handler = &entry->get_handler;
-            } else if(req.method == method::get)
-            {
-                if(entry->get_handler)
-                    handler = &entry->get_handler;
-            }
-
-            if(!handler || !(*handler))
-            {
-                raw_resp.status = 405;
-                raw_resp.set_header("Allow", "GET, HEAD");
-                return;
-            }
-
-            _invoke_handler(req, raw_resp, *handler);
-        };
-    }
-
-    httplib::SSLServer::Handler _make_adapter(method  expected_method,
-                                              handler handler)
-    {
-        return [this, expected_method, handler = std::move(handler)](
-                   const httplib::Request &raw_req,
-                   raw_response           &raw_resp) {
-            request req = detail::parse_httplib_request(raw_req);
-
-            if(req.method != expected_method)
-            {
-                raw_resp.status = 405;
-                raw_resp.set_header(
-                    "Allow",
-                    std::string(detail::to_string(expected_method)));
-                return;
-            }
-
-            _invoke_handler(req, raw_resp, handler);
-        };
-    }
-
-    void _invoke_handler(const request &req,
-                         raw_response  &raw_resp,
-                         const handler &handler)
+    void _invoke_handler(uWS::HttpResponse<false> *res,
+                         const request            &req,
+                         const handler            &h)
     {
         auto     start_time = std::chrono::steady_clock::now();
         response resp;
         resp.status = 200;
+
         try
         {
-            handler(req, resp);
+            h(req, resp);
         }
         catch(...)
         {
@@ -935,22 +303,33 @@ class http_ssl_server
             }
         }
 
-        detail::apply_response(resp, raw_resp);
+        // 写入 Response Status Header
+        std::string status_str = _status_text(resp.status);
+        res->writeStatus(status_str);
+
+        // 写入 Response Headers
+        for(const auto &[k, v] : resp.headers)
+        {
+            res->writeHeader(k, v);
+        }
+
+        // 发送 Response Body 并结束
+        res->end(resp.body);
 
         auto end_time = std::chrono::steady_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-            end_time - start_time);
-
         if(_metrics_handler)
         {
             server_metrics metrics;
-            metrics.method              = req.method;
-            metrics.path                = req.path;
-            metrics.status              = resp.status != 0 ? resp.status : 200;
-            metrics.latency             = duration;
+            metrics.method = req.method;
+            metrics.path   = req.path;
+            metrics.status = resp.status;
+            metrics.latency =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    end_time - start_time);
             metrics.request_body_bytes  = req.body.size();
             metrics.response_body_bytes = resp.body.size();
             metrics.client_ip           = req.client_ip;
+
             try
             {
                 _metrics_handler(metrics);
@@ -961,103 +340,40 @@ class http_ssl_server
         }
     }
 
-    static std::string _get_openssl_error_string()
+    static std::string _status_text(int status)
     {
-        unsigned long err = ERR_get_error();
-        if(err == 0)
-            return "Unknown OpenSSL error";
-        char buf[256];
-        ERR_error_string_n(err, buf, sizeof(buf));
-        return std::string(buf);
+        switch(status)
+        {
+            case 200: return "200 OK";
+            case 201: return "201 Created";
+            case 202: return "202 Accepted";
+            case 204: return "204 No Content";
+            case 301: return "301 Moved Permanently";
+            case 302: return "302 Found";
+            case 304: return "304 Not Modified";
+            case 400: return "400 Bad Request";
+            case 401: return "401 Unauthorized";
+            case 403: return "403 Forbidden";
+            case 404: return "404 Not Found";
+            case 405: return "405 Method Not Allowed";
+            case 409: return "409 Conflict";
+            case 413: return "413 Payload Too Large";
+            case 429: return "429 Too Many Requests";
+            case 500: return "500 Internal Server Error";
+            case 502: return "502 Bad Gateway";
+            case 503: return "503 Service Unavailable";
+            case 504: return "504 Gateway Timeout";
+            default: return std::to_string(status) + " Unknown";
+        }
     }
 
-    void _apply_ssl_config(const ssl_config &cfg)
-    {
-        if(!_server)
-            throw std::runtime_error("SSLServer instance is null");
-
-        SSL_CTX *ctx = static_cast<SSL_CTX *>(_server->tls_context());
-        if(!ctx)
-            throw std::runtime_error(
-                "Failed to acquire SSL_CTX from SSLServer");
-
-        int min_ver = (cfg.min_version == tls_version::tls_1_3)
-                          ? TLS1_3_VERSION
-                          : TLS1_2_VERSION;
-        if(SSL_CTX_set_min_proto_version(ctx, min_ver) != 1)
-            throw std::runtime_error("Failed to set minimum TLS version: "
-                                     + _get_openssl_error_string());
-
-        if(!cfg.tls12_cipher_suites.empty())
-        {
-            if(SSL_CTX_set_cipher_list(ctx, cfg.tls12_cipher_suites.c_str())
-               != 1)
-                throw std::runtime_error("Failed to set TLS 1.2 cipher list '"
-                                         + cfg.tls12_cipher_suites
-                                         + "': " + _get_openssl_error_string());
-        }
-
-        if(!cfg.tls13_cipher_suites.empty())
-        {
-            if(SSL_CTX_set_ciphersuites(ctx, cfg.tls13_cipher_suites.c_str())
-               != 1)
-                throw std::runtime_error("Failed to set TLS 1.3 ciphersuites '"
-                                         + cfg.tls13_cipher_suites
-                                         + "': " + _get_openssl_error_string());
-        }
-
-        if(cfg.client_auth)
-        {
-            SSL_CTX_set_verify(ctx,
-                               SSL_VERIFY_PEER
-                                   | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
-                               nullptr);
-
-            if(!cfg.ca_cert_path.empty() || !cfg.ca_cert_dir.empty())
-            {
-                const char *ca_file = cfg.ca_cert_path.empty()
-                                          ? nullptr
-                                          : cfg.ca_cert_path.c_str();
-                const char *ca_dir =
-                    cfg.ca_cert_dir.empty() ? nullptr : cfg.ca_cert_dir.c_str();
-
-                if(SSL_CTX_load_verify_locations(ctx, ca_file, ca_dir) != 1)
-                {
-                    throw std::runtime_error(
-                        "Failed to load CA verify locations (file: "
-                        + cfg.ca_cert_path + ", dir: " + cfg.ca_cert_dir
-                        + "): " + _get_openssl_error_string());
-                }
-            } else
-            {
-                throw std::runtime_error(
-                    "Client authentication is enabled (client_auth=true), "
-                    "but neither ca_cert_path nor ca_cert_dir is specified");
-            }
-        }
-
-        if(cfg.enable_session_cache)
-        {
-            SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
-            SSL_CTX_set_timeout(ctx, cfg.session_timeout_sec);
-        }
-
-        if(cfg.ssl_ctx_callback)
-            cfg.ssl_ctx_callback(ctx);
-    }
-
-  private:
-    std::unique_ptr<httplib::SSLServer> _server;
-
-    std::thread _worker_thread;
-
-    exception_handler      _exception_handler;
-    server_metrics_handler _metrics_handler;
-
-    std::unordered_map<std::string, route_ptr> _routes;
+    std::vector<route_info> _routes;
+    std::thread             _worker_thread;
+    std::atomic<bool>       _running{false};
+    us_listen_socket_t     *_listen_socket{nullptr};
+    exception_handler       _exception_handler;
+    server_metrics_handler  _metrics_handler;
 };
-
-#endif // CPPHTTPLIB_OPENSSL_SUPPORT
 
 } // namespace hj::http
 

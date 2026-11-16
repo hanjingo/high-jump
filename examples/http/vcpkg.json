@@ -2,11 +2,7 @@
   "dependencies": [
     {
       "name": "hanjingo-high-jump",
-      "features": ["test", "bench", "crash", "telemetry", "log", "options"]
-    },
-    {
-      "name": "cpp-httplib",
-      "features": ["openssl"]
+      "features": ["test", "bench", "crash", "telemetry", "log", "options", "http"]
     }
   ]
 }

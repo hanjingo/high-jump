@@ -97,9 +97,9 @@ endif()
 
 # HTTP library
 if(@HJ_ENABLE_HTTP@)
-    find_package(httplib CONFIG QUIET)
-    if(httplib_FOUND)
-        list(APPEND hj_LIBRARIES httplib::httplib)
+    find_package(unofficial-uwebsockets CONFIG QUIET)
+    if(unofficial-uwebsockets_FOUND)
+        list(APPEND hj_LIBRARIES unofficial::uwebsockets::uwebsockets)
 
         target_compile_definitions(hj INTERFACE HJ_ENABLE_HTTP)
     endif()
@@ -107,9 +107,9 @@ endif()
 
 # HTTPS library
 if(@HJ_ENABLE_HTTPS@)
-    find_package(httplib CONFIG QUIET)
-    if(httplib_FOUND)
-        list(APPEND hj_LIBRARIES httplib::httplib)
+    find_package(unofficial-uwebsockets CONFIG QUIET)
+    if(unofficial-uwebsockets_FOUND)
+        list(APPEND hj_LIBRARIES unofficial::uwebsockets::uwebsockets)
 
         target_compile_definitions(hj INTERFACE HJ_ENABLE_HTTPS)
     endif()

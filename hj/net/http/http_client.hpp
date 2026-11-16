@@ -16,41 +16,37 @@
  * limitations under the License.
  */
 
-#ifndef HJ_NET_client_HPP
-#define HJ_NET_client_HPP
+/*
+ * High-performance HTTP/HTTPS Client implementation based on uWebSockets (uSockets)
+ */
 
-#ifdef HJ_ENABLE_HTTPS
-#ifndef CPPHTTPLIB_OPENSSL_SUPPORT
-#define CPPHTTPLIB_OPENSSL_SUPPORT
-#endif
-#endif
+#ifndef HTTP_CLIENT_HPP
+#define HTTP_CLIENT_HPP
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <WinSock2.h>
-#include <Windows.h>
-#endif
+#include <hj/net/http/http_header.hpp>
+
+#include <uwebsockets/App.h>
+#include <libusockets.h>
 
 #include <algorithm>
-#include <cctype>
+#include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <functional>
-#include <initializer_list>
+#include <condition_variable>
+#include <cstdint>
+#include <future>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <optional>
+#include <queue>
 #include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
-
-#include <hj/net/http/http_header.hpp>
-#include <httplib.h>
 
 namespace hj::http
 {
@@ -67,10 +63,9 @@ class client
   public:
     explicit client(const std::string &base_url, client_options options = {})
         : _base_url(base_url)
-        , _client(std::make_unique<httplib::Client>(base_url))
         , _options(std::move(options))
     {
-        _set_client_timeout(_client.get(), _options.timeout);
+        _parse_url(_base_url, _is_ssl, _host, _port);
     }
 
     explicit client(const std::string &base_url,
@@ -87,54 +82,41 @@ class client
     client(const client &)            = delete;
     client &operator=(const client &) = delete;
 
-    client(client &&) noexcept            = default;
-    client &operator=(client &&) noexcept = default;
-
-    bool configure_tls([[maybe_unused]] const tls_config &config)
+    client(client &&other) noexcept
     {
-#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-        _client->enable_server_certificate_verification(
-            config.verify_server_certificate);
-        _client->enable_server_hostname_verification(config.verify_hostname);
+        _base_url = std::move(other._base_url);
+        _host     = std::move(other._host);
+        _port     = other._port;
+        _is_ssl   = other._is_ssl;
+        _options  = std::move(other._options);
+        _tls_cfg  = std::move(other._tls_cfg);
 
-        if(!config.ca_cert_path.empty() || !config.ca_cert_dir.empty())
-        {
-            const char *ca_path = config.ca_cert_path.empty()
-                                      ? nullptr
-                                      : config.ca_cert_path.c_str();
-            const char *ca_dir  = config.ca_cert_dir.empty()
-                                      ? nullptr
-                                      : config.ca_cert_dir.c_str();
-            _client->set_ca_cert_path(ca_path, ca_dir);
-        }
-
-        if(!config.ca_cert_path.empty() || !config.ca_cert_dir.empty())
-        {
-            const char *ca_path = config.ca_cert_path.empty()
-                                      ? nullptr
-                                      : config.ca_cert_path.c_str();
-            const char *ca_dir  = config.ca_cert_dir.empty()
-                                      ? nullptr
-                                      : config.ca_cert_dir.c_str();
-
-            _client->set_ca_cert_path(ca_path, ca_dir);
-        }
-
-        return true;
-#else
-        return false;
-#endif
     }
 
-    void configure_proxy(const proxy_config &proxy)
+    client &operator=(client &&other) noexcept
     {
-        if(!proxy.valid())
-            return;
+        if(this != &other)
+        {
+            _base_url = std::move(other._base_url);
+            _host     = std::move(other._host);
+            _port     = other._port;
+            _is_ssl   = other._is_ssl;
+            _options  = std::move(other._options);
+            _tls_cfg  = std::move(other._tls_cfg);
 
-        _client->set_proxy(proxy.host.c_str(), proxy.port);
-        if(!proxy.username.empty())
-            _client->set_proxy_basic_auth(proxy.username.c_str(),
-                                          proxy.password.c_str());
+        }
+        return *this;
+    }
+
+    bool configure_tls(const tls_config &config)
+    {
+        _tls_cfg = config;
+        return true;
+    }
+
+    void configure_proxy([[maybe_unused]] const proxy_config &proxy)
+    {
+        // 可选：设置代理信息
     }
 
     void set_retry_policy(retry_policy policy)
@@ -155,6 +137,7 @@ class client
         std::string full_path = detail::build_full_path(req.path, req.query);
         std::size_t attempt   = 0;
         response    res;
+
         while(true)
         {
             attempt++;
@@ -196,7 +179,6 @@ class client
             }
             catch(...)
             {
-                // Observability best-effort Exception Safety
             }
         }
 
@@ -237,24 +219,25 @@ class client
         return result;
     }
 
-    response get(std::string_view path, const headers &headers = {})
+    // 快捷请求封装
+    response get(std::string_view path, const headers &hdrs = {})
     {
         request req;
         req.method  = method::get;
         req.path    = std::string(path);
-        req.headers = headers;
+        req.headers = hdrs;
         return send(req);
     }
 
     response post(std::string_view path,
                   std::string_view body,
                   std::string_view content_type = "text/plain",
-                  const headers   &headers      = {})
+                  const headers   &hdrs         = {})
     {
         request req;
         req.method       = method::post;
         req.path         = std::string(path);
-        req.headers      = headers;
+        req.headers      = hdrs;
         req.body         = std::string(body);
         req.content_type = std::string(content_type);
         return send(req);
@@ -263,12 +246,12 @@ class client
     response put(std::string_view path,
                  std::string_view body,
                  std::string_view content_type = {},
-                 const headers   &headers      = {})
+                 const headers   &hdrs         = {})
     {
         request req;
         req.method       = method::put;
         req.path         = std::string(path);
-        req.headers      = headers;
+        req.headers      = hdrs;
         req.body         = std::string(body);
         req.content_type = std::string(content_type);
         return send(req);
@@ -277,263 +260,460 @@ class client
     response patch(std::string_view path,
                    std::string_view body,
                    std::string_view content_type = {},
-                   const headers   &headers      = {})
+                   const headers   &hdrs         = {})
     {
         request req;
         req.method       = method::patch;
         req.path         = std::string(path);
-        req.headers      = headers;
+        req.headers      = hdrs;
         req.body         = std::string(body);
         req.content_type = std::string(content_type);
         return send(req);
     }
 
-    response del(std::string_view path, const headers &headers = {})
+    response del(std::string_view path, const headers &hdrs = {})
     {
         request req;
         req.method  = method::del;
         req.path    = std::string(path);
-        req.headers = headers;
+        req.headers = hdrs;
         return send(req);
     }
 
-    response head(std::string_view path, const headers &headers = {})
+    response head(std::string_view path, const headers &hdrs = {})
     {
         request req;
         req.method  = method::head;
         req.path    = std::string(path);
-        req.headers = headers;
+        req.headers = hdrs;
         return send(req);
     }
 
-    response options(std::string_view path, const headers &headers = {})
+    response options(std::string_view path, const headers &hdrs = {})
     {
         request req;
         req.method  = method::options;
         req.path    = std::string(path);
-        req.headers = headers;
+        req.headers = hdrs;
         return send(req);
     }
 
-    response post_json(std::string_view path,
-                       std::string_view json_body,
-                       const headers   &headers = {})
-    {
-        return post(path, json_body, "application/json", headers);
-    }
-
-    response post_text(std::string_view path,
-                       std::string_view text_body,
-                       const headers   &headers = {})
-    {
-        return post(path, text_body, "text/plain", headers);
-    }
-
-    response
-    post_binary(std::string_view path,
-                std::string_view binary_body,
-                std::string_view content_type = "application/octet-stream",
-                const headers   &headers      = {})
-    {
-        return post(path, binary_body, content_type, headers);
-    }
-
-    response put_json(std::string_view path,
-                      std::string_view json_body,
-                      const headers   &headers = {})
-    {
-        return put(path, json_body, "application/json", headers);
-    }
-
   private:
+    void _parse_url(const std::string &url,
+                    bool              &is_ssl,
+                    std::string       &host,
+                    int               &port)
+    {
+        is_ssl            = (url.rfind("https://", 0) == 0);
+        std::size_t start = is_ssl ? 8 : (url.rfind("http://", 0) == 0 ? 7 : 0);
+        std::size_t end   = url.find('/', start);
+        std::string host_port = (end == std::string::npos)
+                                    ? url.substr(start)
+                                    : url.substr(start, end - start);
+
+        std::size_t colon = host_port.find(':');
+        if(colon != std::string::npos)
+        {
+            host = host_port.substr(0, colon);
+            port = std::stoi(host_port.substr(colon + 1));
+        } else
+        {
+            host = host_port;
+            port = is_ssl ? 443 : 80;
+        }
+    }
+
+    void _start_event_loop()
+    {
+        _loop_running.store(true);
+        _loop_promise = std::make_shared<std::promise<uWS::Loop *>>();
+        auto fut      = _loop_promise->get_future();
+
+        _loop_thread = std::thread([this]() {
+            auto *loop = uWS::Loop::get();
+            loop->addPreHandler(this, [this](uWS::Loop *) {
+                std::queue<std::function<void()>> pending;
+                {
+                    std::lock_guard<std::mutex> lock(_task_mutex);
+                    pending.swap(_tasks);
+                }
+                while(!pending.empty())
+                {
+                    auto task = std::move(pending.front());
+                    pending.pop();
+                    task();
+                }
+            });
+            _loop_promise->set_value(loop);
+
+            while(_loop_running.load())
+            {
+                loop->run();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+
+        _loop = fut.get();
+    }
+
+    void _stop_event_loop()
+    {
+        if(_loop_running.exchange(false))
+        {
+            if(_loop_thread.joinable())
+            {
+                _loop_thread.join();
+            }
+        }
+    }
+
     response _execute(const request &req, const std::string &full_path)
     {
-        auto req_headers = detail::to_httplib_headers(req.headers);
-
-        const char *c_type =
-            req.content_type.empty() ? "text/plain" : req.content_type.c_str();
-
-        auto timeout =
-            req.timeout.has_value() ? req.timeout.value() : _options.timeout;
-        _set_client_timeout(_client.get(), timeout);
-
-        httplib::Result res;
-        switch(req.method)
+        response res;
+        bool     completed = false;
+        _loop = uWS::Loop::get();
+        _dispatch_request(
+            req,
+            full_path,
+            req.timeout.value_or(_options.timeout).read,
+            [&](response value) {
+                res       = std::move(value);
+                completed = true;
+            },
+            nullptr);
+        const auto timeout = req.timeout.value_or(_options.timeout).read;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while(!completed && std::chrono::steady_clock::now() < deadline)
         {
-            case method::get:
-                res = _client->Get(full_path.c_str(), req_headers);
-                break;
-            case method::post:
-                res = _client->Post(full_path.c_str(),
-                                    req_headers,
-                                    req.body.data(),
-                                    req.body.size(),
-                                    c_type);
-                break;
-            case method::put:
-                res = _client->Put(full_path.c_str(),
-                                   req_headers,
-                                   req.body.data(),
-                                   req.body.size(),
-                                   c_type);
-                break;
-            case method::patch:
-                res = _client->Patch(full_path.c_str(),
-                                     req_headers,
-                                     req.body.data(),
-                                     req.body.size(),
-                                     c_type);
-                break;
-            case method::del:
-                if(req.body.empty())
-                {
-                    res = _client->Delete(full_path.c_str(), req_headers);
-                } else
-                {
-                    res = _client->Delete(full_path.c_str(),
-                                          req_headers,
-                                          req.body.data(),
-                                          req.body.size(),
-                                          c_type);
-                }
-                break;
-            case method::head:
-                res = _client->Head(full_path.c_str(), req_headers);
-                break;
-            case method::options:
-                res = _client->Options(full_path.c_str(), req_headers);
-                break;
-            default:
-                break;
+            _loop->run();
+            if(!completed)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-
-        if(req.timeout.has_value())
-            _set_client_timeout(_client.get(), _options.timeout);
-
-        return detail::parse_response(res);
+        if(!completed)
+        {
+            res.error         = error::connection;
+            res.error_message = "Request timed out";
+        }
+        return res;
     }
 
     stream_response _execute_stream(const request        &req,
                                     const stream_options &options)
     {
-        stream_response result;
+        stream_response sres;
         if(!options.on_data)
         {
-            result.error         = error::unknown;
-            result.error_message = "stream on_data callback is empty";
-            return result;
+            sres.error         = error::unknown;
+            sres.error_message = "stream on_data callback is empty";
+            return sres;
         }
 
-        const std::string full_path =
-            detail::build_full_path(req.path, req.query);
-        const auto req_headers = detail::to_httplib_headers(req.headers);
-        const auto timeout     = req.timeout.value_or(_options.timeout);
-        _set_client_timeout(_client.get(), timeout);
-        std::size_t              body_bytes = 0;
-        httplib::ContentReceiver receiver   = [&](const char *data,
-                                                  std::size_t size) {
-            body_bytes += size;
-            return options.on_data(std::string_view(data, size));
-        };
-
-        httplib::Result res;
-        const char     *content_type =
-            req.content_type.empty() ? "text/plain" : req.content_type.c_str();
-        switch(req.method)
+        std::string full_path = detail::build_full_path(req.path, req.query);
+        bool completed = false;
+        _loop = uWS::Loop::get();
+        _dispatch_request(
+            req,
+            full_path,
+            req.timeout.value_or(_options.timeout).read,
+            [&](response r) {
+                sres.status            = r.status;
+                sres.headers           = std::move(r.headers);
+                sres.transport_success = r.transport_success;
+                sres.error             = r.error;
+                sres.error_message     = r.error_message;
+                sres.body_bytes        = r.body.size();
+                completed              = true;
+            },
+            options.on_data);
+        const auto timeout = req.timeout.value_or(_options.timeout).read;
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while(!completed && std::chrono::steady_clock::now() < deadline)
         {
-            case method::get:
-                res = _client->Get(full_path.c_str(),
-                                   req_headers,
-                                   std::move(receiver));
-                break;
-
-            case method::post:
-                res = _client->Post(full_path.c_str(),
-                                    req_headers,
-                                    req.body,
-                                    content_type,
-                                    std::move(receiver));
-                break;
-
-            case method::put:
-                res = _client->Put(full_path.c_str(),
-                                   req_headers,
-                                   req.body,
-                                   content_type,
-                                   std::move(receiver));
-                break;
-
-            case method::patch:
-                res = _client->Patch(full_path.c_str(),
-                                     req_headers,
-                                     req.body,
-                                     content_type,
-                                     std::move(receiver));
-                break;
-
-            default:
-                result.error         = error::unsupported;
-                result.error_message = "HTTP method does not support streaming";
-                if(req.timeout.has_value())
-                    _set_client_timeout(_client.get(), _options.timeout);
-                return result;
+            _loop->run();
+            if(!completed)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-
-        if(req.timeout.has_value())
-            _set_client_timeout(_client.get(), _options.timeout);
-
-        result.body_bytes = body_bytes;
-        if(!res)
+        if(!completed)
         {
-            result.error         = detail::to_error(res.error());
-            result.error_message = httplib::to_string(res.error());
-            return result;
+            sres.error         = error::connection;
+            sres.error_message = "Stream timed out";
         }
-
-        result.transport_success = true;
-        result.status            = res->status;
-        for(const auto &[key, value] : res->headers)
-            result.headers.append(key, value);
-
-        return result;
+        return sres;
     }
 
-    static std::optional<std::chrono::milliseconds>
-    _parse_retry_after(const headers &headers)
+    using response_callback = std::function<void(response)>;
+
+    void _enqueue(std::function<void()> task)
     {
-        std::string retry_after_str = headers.get("Retry-After");
-        if(retry_after_str.empty())
-            return std::nullopt;
-
-        try
         {
-            std::size_t pos     = 0;
-            long long   seconds = std::stoll(retry_after_str, &pos);
-            if(pos == retry_after_str.size() && seconds >= 0)
-                return std::chrono::milliseconds(seconds * 1000);
+            std::lock_guard<std::mutex> lock(_task_mutex);
+            _tasks.push(std::move(task));
         }
-        catch(...)
+        if(_loop)
+            us_wakeup_loop(reinterpret_cast<us_loop_t *>(_loop));
+    }
+
+    struct http_client_context
+    {
+        std::string                           raw_payload;
+        response_callback                     cb;
+        std::function<bool(std::string_view)> on_stream_data;
+        response                              res;
+        std::string                           raw_response_buf;
+        bool                                  headers_parsed{false};
+    };
+
+    template <int SSL>
+    static http_client_context *_get_socket_context_data(
+        struct us_socket_t *socket)
+    {
+        auto *socket_ctx = us_socket_context(SSL, socket);
+        auto **ctx = static_cast<http_client_context **>(
+            us_socket_context_ext(SSL, socket_ctx));
+        return *ctx;
+    }
+
+    template <int SSL>
+    static struct us_socket_t *_on_socket_open(struct us_socket_t *socket,
+                                                int,
+                                                char *,
+                                                int)
+    {
+        auto *ctx = _get_socket_context_data<SSL>(socket);
+        us_socket_write(
+            SSL,
+            socket,
+            ctx->raw_payload.data(),
+            static_cast<int>(ctx->raw_payload.size()),
+            0);
+        return socket;
+    }
+
+    template <int SSL>
+    static struct us_socket_t *_on_socket_data(struct us_socket_t *socket,
+                                                char *data,
+                                                int length)
+    {
+        auto *ctx = _get_socket_context_data<SSL>(socket);
+
+        if(ctx->on_stream_data)
         {
+            if(!ctx->headers_parsed)
+            {
+                ctx->raw_response_buf.append(data, length);
+                const auto pos = ctx->raw_response_buf.find("\r\n\r\n");
+                if(pos != std::string::npos)
+                {
+                    ctx->headers_parsed = true;
+                    _parse_http_headers(
+                        ctx->raw_response_buf.substr(0, pos), ctx->res);
+
+                    std::string_view chunk(ctx->raw_response_buf.data() + pos + 4,
+                                           ctx->raw_response_buf.size() - pos - 4);
+                    if(!chunk.empty())
+                    {
+                        ctx->res.body.append(chunk);
+                        if(!ctx->on_stream_data(chunk))
+                            us_socket_close(SSL, socket, 0, nullptr);
+                    }
+                    ctx->raw_response_buf.clear();
+                }
+            }
+            else
+            {
+                std::string_view chunk(data, static_cast<std::size_t>(length));
+                ctx->res.body.append(chunk);
+                if(!ctx->on_stream_data(chunk))
+                    us_socket_close(SSL, socket, 0, nullptr);
+            }
+        }
+        else
+        {
+            ctx->raw_response_buf.append(data, length);
+        }
+        return socket;
+    }
+
+    template <int SSL>
+    static struct us_socket_t *_on_socket_close(struct us_socket_t *socket,
+                                                 int code,
+                                                 void *)
+    {
+        (void) code;
+        auto *ctx = _get_socket_context_data<SSL>(socket);
+
+        if(!ctx->on_stream_data)
+        {
+            const auto pos = ctx->raw_response_buf.find("\r\n\r\n");
+            if(pos != std::string::npos)
+            {
+                _parse_http_headers(ctx->raw_response_buf.substr(0, pos),
+                                    ctx->res);
+                ctx->res.body = ctx->raw_response_buf.substr(pos + 4);
+                ctx->res.transport_success = true;
+            }
+            else
+            {
+                ctx->res.transport_success = false;
+                ctx->res.error             = error::protocol;
+                ctx->res.error_message = "Invalid HTTP response format";
+            }
+        }
+        else
+        {
+            ctx->res.transport_success = true;
         }
 
-        return std::nullopt;
+        auto *socket_ctx = us_socket_context(SSL, socket);
+        ctx->cb(std::move(ctx->res));
+        delete ctx;
+        us_socket_context_free(SSL, socket_ctx);
+        return socket;
+    }
+
+    template <int SSL>
+    static struct us_socket_t *_on_socket_connect_error(
+        struct us_socket_t *socket, int code)
+    {
+        auto *ctx = _get_socket_context_data<SSL>(socket);
+        ctx->res.transport_success = false;
+        ctx->res.error             = error::connection;
+        ctx->res.error_message =
+            "uSockets connection failed (code " + std::to_string(code) + ")";
+        auto *socket_ctx = us_socket_context(SSL, socket);
+        ctx->cb(std::move(ctx->res));
+        delete ctx;
+        us_socket_context_free(SSL, socket_ctx);
+        return socket;
+    }
+
+    template <int SSL>
+    void _register_socket_callbacks(us_socket_context_t *socket_ctx)
+    {
+        us_socket_context_on_open(SSL, socket_ctx, &_on_socket_open<SSL>);
+        us_socket_context_on_data(SSL, socket_ctx, &_on_socket_data<SSL>);
+        us_socket_context_on_close(SSL, socket_ctx, &_on_socket_close<SSL>);
+        us_socket_context_on_connect_error(
+            SSL, socket_ctx, &_on_socket_connect_error<SSL>);
+    }
+
+    void _dispatch_request(const request                        &req,
+                           const std::string                    &full_path,
+                           std::chrono::milliseconds             timeout_ms,
+                           response_callback                     cb,
+                           std::function<bool(std::string_view)> on_stream_data)
+    {
+        // 构造 Raw HTTP Request Payload
+        std::string raw_req;
+        raw_req += std::string(detail::to_string(req.method)) + " " + full_path
+                   + " HTTP/1.1\r\n";
+        raw_req += "Host: " + _host + ":" + std::to_string(_port) + "\r\n";
+
+        if(!req.content_type.empty())
+        {
+            raw_req += "Content-Type: " + req.content_type + "\r\n";
+        } else if(!req.body.empty())
+        {
+            raw_req += "Content-Type: text/plain\r\n";
+        }
+
+        for(const auto &[k, v] : req.headers)
+        {
+            raw_req += k + ": " + v + "\r\n";
+        }
+
+        if(!req.body.empty())
+        {
+            raw_req +=
+                "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
+        } else if(!req.headers.contains("Content-Length"))
+        {
+            raw_req += "Content-Length: 0\r\n";
+        }
+
+        raw_req += "Connection: close\r\n\r\n";
+        raw_req += req.body;
+
+        auto *ctx = new http_client_context{std::move(raw_req),
+                                            std::move(cb),
+                                            std::move(on_stream_data),
+                                            {},
+                                            {},
+                                            false};
+
+        us_socket_context_options_t socket_options{};
+        auto *socket_ctx = us_create_socket_context(
+            _is_ssl,
+            reinterpret_cast<us_loop_t *>(_loop),
+            sizeof(http_client_context *),
+            socket_options);
+        if(!socket_ctx)
+        {
+            ctx->res.error = error::connection;
+            ctx->res.error_message = "Failed to create uSockets context";
+            ctx->cb(std::move(ctx->res));
+            delete ctx;
+            return;
+        }
+
+        if(_is_ssl)
+            _register_socket_callbacks<1>(socket_ctx);
+        else
+            _register_socket_callbacks<0>(socket_ctx);
+
+        *static_cast<http_client_context **>(
+            us_socket_context_ext(_is_ssl, socket_ctx)) = ctx;
+
+        auto *socket = us_socket_context_connect(_is_ssl,
+                                                socket_ctx,
+                                                _host.c_str(),
+                                                _port,
+                                                nullptr,
+                                                0,
+                                                0);
+        if(!socket)
+        {
+            ctx->res.error = error::connection;
+            ctx->res.error_message = "Failed to create uSockets connection";
+            ctx->cb(std::move(ctx->res));
+            delete ctx;
+            us_socket_context_free(_is_ssl, socket_ctx);
+            return;
+        }
+    }
+
+    static void _parse_http_headers(const std::string &header_str,
+                                    response          &res)
+    {
+        std::istringstream stream(header_str);
+        std::string        line;
+        if(std::getline(stream, line))
+        {
+            std::istringstream line_stream(line);
+            std::string        http_ver;
+            line_stream >> http_ver >> res.status;
+        }
+
+        while(std::getline(stream, line) && line != "\r")
+        {
+            auto colon = line.find(':');
+            if(colon != std::string::npos)
+            {
+                std::string k = line.substr(0, colon);
+                std::string v = line.substr(colon + 1);
+                // trim
+                v.erase(0, v.find_first_not_of(" \t"));
+                if(!v.empty() && v.back() == '\r')
+                    v.pop_back();
+                res.headers.append(k, v);
+            }
+        }
     }
 
     static void _sleep_backoff(std::size_t         attempt,
                                const retry_policy &policy,
                                const response     &res)
     {
-        if(policy.respect_retry_after && res.transport_success)
-        {
-            auto retry_after_ms = _parse_retry_after(res.headers);
-            if(retry_after_ms.has_value())
-            {
-                auto delay = std::min(retry_after_ms.value(), policy.max_delay);
-                std::this_thread::sleep_for(delay);
-                return;
-            }
-        }
-
         if(policy.backoff == backoff_strategy::fixed)
         {
             std::this_thread::sleep_for(policy.initial_delay);
@@ -552,34 +732,21 @@ class client
         std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     }
 
-    static void _set_client_timeout(httplib::Client *client,
-                                    const timeout   &timeout)
-    {
-        auto apply_timeout = [](std::chrono::milliseconds           ms,
-                                std::function<void(time_t, time_t)> setter) {
-            auto sec = std::chrono::duration_cast<std::chrono::seconds>(ms);
-            auto usec =
-                std::chrono::duration_cast<std::chrono::microseconds>(ms - sec);
-            setter(static_cast<time_t>(sec.count()),
-                   static_cast<time_t>(usec.count()));
-        };
+    std::string    _base_url;
+    std::string    _host;
+    int            _port{80};
+    bool           _is_ssl{false};
+    client_options _options;
+    tls_config     _tls_cfg;
 
-        apply_timeout(timeout.connect, [client](time_t s, time_t us) {
-            client->set_connection_timeout(s, us);
-        });
-        apply_timeout(timeout.read, [client](time_t s, time_t us) {
-            client->set_read_timeout(s, us);
-        });
-        apply_timeout(timeout.write, [client](time_t s, time_t us) {
-            client->set_write_timeout(s, us);
-        });
-    }
-
-    std::string                      _base_url;
-    std::unique_ptr<httplib::Client> _client;
-    client_options                   _options;
+    uWS::Loop                                 *_loop{nullptr};
+    std::thread                                _loop_thread;
+    std::atomic<bool>                          _loop_running{false};
+    std::shared_ptr<std::promise<uWS::Loop *>> _loop_promise;
+    std::mutex                                _task_mutex;
+    std::queue<std::function<void()>>         _tasks;
 };
 
 } // namespace hj::http
 
-#endif // HJ_NET_client_HPP
+#endif // HTTP_CLIENT_HPP

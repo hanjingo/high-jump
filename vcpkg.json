@@ -27,10 +27,6 @@
     "clickhouse-cpp",
     "concurrentqueue",
     {
-      "name": "cpp-httplib",
-      "features": ["openssl"]
-    },
-    {
       "name": "eigen3",
       "default-features": false
     },
@@ -83,6 +79,7 @@
       "name": "whisper-cpp",
       "default-features": false
     },
+    "uwebsockets",
     "yaml-cpp",
     {
       "name": "zeromq",
@@ -106,11 +103,11 @@
       ]
     },
     "https": {
-      "description": "Enable HTTPS support for cpp-httplib",
+      "description": "Enable HTTPS support for uwebsockets",
       "dependencies": [
         {
-          "name": "cpp-httplib",
-          "features": ["openssl"]
+          "name": "uwebsockets",
+          "features": ["ssl"]
         }
       ]
     }

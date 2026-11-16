@@ -126,7 +126,6 @@ endif()
 
 # add vcpkg library
 find_package(hj REQUIRED)
-find_package(httplib CONFIG REQUIRED)
 
 # source files
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -138,7 +137,7 @@ aux_source_directory(./src SRC)
 add_executable(${PROJECT_NAME} ${SRC})
 
 # link library
-set(LINK_LIBS ${CMAKE_DL_LIBS} ${hj_LIBRARIES} httplib::httplib)
+set(LINK_LIBS ${CMAKE_DL_LIBS} ${hj_LIBRARIES} hj)
 if(WIN32)
     list(APPEND LINK_LIBS 
         bcrypt

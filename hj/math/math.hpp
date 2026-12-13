@@ -7,6 +7,8 @@
 
 #include <hj/math/matrix.hpp>
 
+#include <hj/math/numeric.hpp>
+
 #include <hj/math/random.hpp>
 
 #endif

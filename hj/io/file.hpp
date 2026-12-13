@@ -19,6 +19,9 @@
 #ifndef FILE_HPP
 #define FILE_HPP
 
+#include <stdexcept>
+#include <system_error>
+
 #ifndef FSIZE
 #define FSIZE unsigned long long
 #endif
@@ -42,5 +45,61 @@
 #ifndef TB
 #define TB(n) ((FSIZE) (n) * 0x10000000000)
 #endif
+
+namespace hj::file
+{
+
+enum class error_code
+{
+    ok = 0,
+    file_not_found,
+    permission_denied
+};
+
+class file_err_category final : public std::error_category
+{
+  public:
+    const char *name() const noexcept override { return "file_err_category"; }
+
+    std::string message(int ev) const override
+    {
+        switch(static_cast<error_code>(ev))
+        {
+            case error_code::ok:
+                return "No error";
+            case error_code::file_not_found:
+                return "File not found";
+            case error_code::permission_denied:
+                return "Permission denied";
+            default:
+                return "Unknown error";
+        }
+    }
+};
+
+inline const std::error_category &file_err_category_instance()
+{
+    static file_err_category instance;
+    return instance;
+}
+
+inline std::error_code make_error_code(error_code e) noexcept
+{
+    return std::error_code(static_cast<int>(e),
+                           hj::file::file_err_category_instance());
+}
+
+} // namespace hj::file
+
+template <>
+struct std::is_error_code_enum<hj::file::error_code> : std::true_type
+{
+};
+
+namespace hj::file
+{
+// TODO
+
+} // namespace hj::file
 
 #endif

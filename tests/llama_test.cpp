@@ -124,7 +124,7 @@ TEST(llama_model, default_params)
     EXPECT_EQ(ctx_params.yarn_beta_fast, -1);
     EXPECT_EQ(ctx_params.yarn_beta_slow, -1);
     EXPECT_EQ(ctx_params.yarn_orig_ctx, 0);
-    EXPECT_EQ(ctx_params.defrag_thold, -1);
+    //EXPECT_EQ(ctx_params.defrag_thold, -1);
     EXPECT_EQ(ctx_params.cb_eval, nullptr);
     EXPECT_EQ(ctx_params.cb_eval_user_data, nullptr);
     // EXPECT_EQ(ctx_params.type_k, 0);

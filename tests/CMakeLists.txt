@@ -56,7 +56,7 @@ find_package(GTest REQUIRED)
 find_package(ZeroMQ REQUIRED)
 find_package(SQLite3 REQUIRED)
 find_package(Eigen3 REQUIRED)
-find_package(unofficial-uwebsockets REQUIRED)
+find_package(httplib REQUIRED)
 find_package(behaviortree_cpp REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(pugixml REQUIRED)
@@ -247,9 +247,6 @@ target_link_libraries(${PROJECT_NAME}
 
     # Tesseract OCR
     Tesseract::libtesseract
-
-    # http/https/ws
-    unofficial::uwebsockets::uwebsockets
 )
 
 # for os-specific libraries

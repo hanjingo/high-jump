@@ -325,7 +325,7 @@ This project integrates or works with the following third-party libraries (manag
 - flatbuffers: https://github.com/google/flatbuffers
 - sqlite3: https://github.com/sqlite/sqlite
 - BehaviorTree.CPP: https://github.com/BehaviorTree/BehaviorTree.CPP
-- uWebSockets: https://github.com/uNetworking/uWebSockets
+- cpp-httplib: https://github.com/yhirose/cpp-httplib
 - hiredis: https://github.com/redis/hiredis
 - hidapi: https://github.com/signal11/hidapi
 - breakpad: https://github.com/google/breakpad

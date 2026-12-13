@@ -871,13 +871,15 @@ class model
     int n_vocab() const
     {
         auto vocab = get_vocab();
-        return vocab ? llama_n_vocab(vocab) : 0;
+        // return vocab ? llama_n_vocab(vocab) : 0;
+        return vocab ? llama_vocab_n_tokens(vocab) : 0;
     }
 
     bool token_is_eog(token_t token) const
     {
         auto vocab = get_vocab();
-        return vocab ? llama_token_is_eog(vocab, token) : false;
+        // return vocab ? llama_token_is_eog(vocab, token) : false;
+        return vocab ? llama_vocab_is_eog(vocab, token) : false;
     }
 
     int32_t token_to_piece(token_t token,
@@ -1328,11 +1330,11 @@ class context
 struct sampler_options
 {
     // Penalties
-    int32_t penalty_last_n    = 64;
+    int32_t penalty_last_n = 64;
     // 1.0 disables repetition penalty and is the neutral default.
-    float   penalty_repeat    = 1.0f;
-    float   penalty_frequency = 0.0f;
-    float   penalty_present   = 0.0f;
+    float penalty_repeat    = 1.0f;
+    float penalty_frequency = 0.0f;
+    float penalty_present   = 0.0f;
 
     // Filters & Selectors
     int32_t top_k          = 40;
@@ -1393,9 +1395,9 @@ struct sampler_options
         if(penalty_last_n < 0)
             return make_error_code(error_code::invalid_argument);
 
-        const bool penalties_enabled =
-            penalty_repeat != 1.0f || penalty_frequency != 0.0f
-            || penalty_present != 0.0f;
+        const bool penalties_enabled = penalty_repeat != 1.0f
+                                       || penalty_frequency != 0.0f
+                                       || penalty_present != 0.0f;
         if(penalties_enabled && !vocab)
             return make_error_code(error_code::invalid_argument);
 

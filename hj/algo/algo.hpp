@@ -1,6 +1,8 @@
 #ifndef ALGO_HPP
 #define ALGO_HPP
 
+#include <hj/algo/algorithm.hpp>
+
 #include <hj/algo/astar.hpp>
 
 #ifdef HJ_ENABLE_HEHAVIOR_TREE

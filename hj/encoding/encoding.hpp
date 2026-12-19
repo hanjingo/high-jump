@@ -1,6 +1,8 @@
 #ifndef ENCODING_HPP
 #define ENCODING_HPP
 
+#include <hj/encoding/ascii.hpp>
+
 #include <hj/encoding/bits.hpp>
 
 #include <hj/encoding/bytes.hpp>

@@ -144,14 +144,15 @@ DEFINE_GUID(GUID_DEVINTERFACE_KEYBOARD,
 
 typedef struct
 {
-    IOHIDDeviceRef device;
-    int            has_event;
-    hj_key_event_t last_event;
+    IOHIDManagerRef manager;
+    IOHIDDeviceRef  device;
+    int             has_event;
+    hj_key_event_t  last_event;
 } hj_mac_keyboard_t;
 
-static void mac_keyboard_callback(void *context,
-                                  IOReturn result,
-                                  void *sender,
+static void mac_keyboard_callback(void         *context,
+                                  IOReturn      result,
+                                  void         *sender,
                                   IOHIDValueRef value)
 {
     (void) sender;
@@ -159,8 +160,7 @@ static void mac_keyboard_callback(void *context,
     if(result != kIOReturnSuccess || !context || !value)
         return;
 
-    hj_mac_keyboard_t *dev_ctx =
-        (hj_mac_keyboard_t *) context;
+    hj_mac_keyboard_t *dev_ctx = (hj_mac_keyboard_t *) context;
 
     IOHIDElementRef element = IOHIDValueGetElement(value);
     if(!element)
@@ -529,10 +529,12 @@ hj_keyboard_open(const char *device_path, hj_keyboard_handle_t *out_handle)
         CFRelease(manager);
         return HJ_KEYBOARD_ERR_OPEN_FAILED;
     }
+    CFRetain(target_device);
 
     IOReturn res = IOHIDDeviceOpen(target_device, kIOHIDOptionsTypeNone);
     if(res != kIOReturnSuccess)
     {
+        CFRelease(target_device);
         CFRelease(manager);
         return HJ_KEYBOARD_ERR_OPEN_FAILED;
     }
@@ -541,10 +543,15 @@ hj_keyboard_open(const char *device_path, hj_keyboard_handle_t *out_handle)
         (hj_mac_keyboard_t *) calloc(1, sizeof(hj_mac_keyboard_t));
     if(!dev_ctx)
     {
+        IOHIDDeviceClose(target_device, kIOHIDOptionsTypeNone);
+        CFRelease(target_device);
         CFRelease(manager);
         return HJ_KEYBOARD_ERR_INTERNAL;
     }
-    dev_ctx->device = target_device;
+
+    dev_ctx->manager = manager;
+    dev_ctx->device  = target_device;
+
     IOHIDDeviceRegisterInputValueCallback(target_device,
                                           mac_keyboard_callback,
                                           dev_ctx);
@@ -552,7 +559,6 @@ hj_keyboard_open(const char *device_path, hj_keyboard_handle_t *out_handle)
                                    CFRunLoopGetCurrent(),
                                    kCFRunLoopDefaultMode);
 
-    CFRelease(manager);
     *out_handle = (hj_keyboard_handle_t) dev_ctx;
     return HJ_KEYBOARD_OK;
 
@@ -579,10 +585,16 @@ HJ_KEYBOARD_API hj_keyboard_err_t hj_keyboard_close(hj_keyboard_handle_t handle)
     {
         if(dev_ctx->device)
         {
+            IOHIDDeviceRegisterInputValueCallback(dev_ctx->device, NULL, NULL);
             IOHIDDeviceUnscheduleFromRunLoop(dev_ctx->device,
                                              CFRunLoopGetCurrent(),
                                              kCFRunLoopDefaultMode);
             IOHIDDeviceClose(dev_ctx->device, kIOHIDOptionsTypeNone);
+            CFRelease(dev_ctx->device);
+        }
+        if(dev_ctx->manager)
+        {
+            CFRelease(dev_ctx->manager);
         }
         free(dev_ctx);
     }

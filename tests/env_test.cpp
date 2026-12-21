@@ -58,10 +58,18 @@ TEST_F(env, compile_time_macros)
 
 TEST_F(env, cpu_configuration)
 {
-    int64_t cpu_count = hj_env_get(HJ_CONF_CPU_COUNT);
-    EXPECT_GT(cpu_count, 0);
-    EXPECT_LE(cpu_count, 256);
-    EXPECT_EQ(cpu_count, HJ_ENV_CPU_COUNT);
+    int64_t sys_cpu_count = hj_env_get(HJ_CONF_SYSTEM_CPU_COUNT);
+    EXPECT_GT(sys_cpu_count, 0);
+    EXPECT_LE(sys_cpu_count, 1024);
+    EXPECT_EQ(sys_cpu_count, HJ_ENV_SYSTEM_CPU_COUNT);
+
+    hj_env_result_t proc_cpu_count = hj_env_query(HJ_CONF_PROCESS_CPU_COUNT);
+    EXPECT_NE(proc_cpu_count.status, HJ_ENV_STATUS_ERROR);
+    if(proc_cpu_count.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(proc_cpu_count.value, 0);
+        EXPECT_LE(proc_cpu_count.value, sys_cpu_count);
+    }
 }
 
 TEST_F(env, memory_configuration)
@@ -72,10 +80,37 @@ TEST_F(env, memory_configuration)
                 || page_size == 65536);
     EXPECT_EQ(page_size, HJ_ENV_MEMORY_PAGE_SIZE);
 
-    int64_t virtual_mem_max = hj_env_get(HJ_CONF_VIRTUAL_MEMORY_MAX);
-    if(IsValidValue(virtual_mem_max))
+    hj_env_result_t sys_phys_mem = hj_env_query(HJ_CONF_SYSTEM_PHYSICAL_MEMORY);
+    EXPECT_NE(sys_phys_mem.status, HJ_ENV_STATUS_ERROR);
+    if(sys_phys_mem.status == HJ_ENV_STATUS_OK)
     {
-        EXPECT_GT(virtual_mem_max, 0);
+        EXPECT_GT(sys_phys_mem.value, 0);
+    }
+
+    hj_env_result_t sys_virtual_mem =
+        hj_env_query(HJ_CONF_SYSTEM_VIRTUAL_MEMORY);
+    EXPECT_NE(sys_virtual_mem.status, HJ_ENV_STATUS_ERROR);
+    if(sys_virtual_mem.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(sys_virtual_mem.value, 0);
+        if(sys_phys_mem.status == HJ_ENV_STATUS_OK)
+        {
+            EXPECT_GE(sys_virtual_mem.value, sys_phys_mem.value);
+        }
+    }
+
+    hj_env_result_t proc_virtual_as =
+        hj_env_query(HJ_CONF_PROCESS_VIRTUAL_ADDR_SPACE);
+    EXPECT_NE(proc_virtual_as.status, HJ_ENV_STATUS_ERROR);
+    if(proc_virtual_as.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(proc_virtual_as.value, 0);
+    }
+
+    int64_t virtual_mem_limit = hj_env_get(HJ_CONF_PROCESS_VIRTUAL_MEM_LIMIT);
+    if(IsValidValue(virtual_mem_limit))
+    {
+        EXPECT_GT(virtual_mem_limit, 0);
     }
 }
 
@@ -99,10 +134,24 @@ TEST_F(env, process_configuration)
 TEST_F(env, system_limits)
 {
     int64_t clk_tck = hj_env_get(HJ_CONF_CLK_TCK);
-    EXPECT_GT(clk_tck, 0);
+    if(IsValidValue(clk_tck))
+    {
+        EXPECT_GT(clk_tck, 0);
+    }
 
-    int64_t arg_max = hj_env_get(HJ_CONF_ARG_MAX);
-    EXPECT_GT(arg_max, 1024);
+    int64_t perf_freq = hj_env_get(HJ_CONF_PERF_COUNTER_FREQUENCY);
+    if(IsValidValue(perf_freq))
+    {
+        EXPECT_GT(perf_freq, 0);
+    }
+    EXPECT_EQ(perf_freq, HJ_ENV_PERF_COUNTER_FREQUENCY);
+
+    hj_env_result_t arg_max = hj_env_query(HJ_CONF_ARG_MAX);
+    EXPECT_NE(arg_max.status, HJ_ENV_STATUS_ERROR);
+    if(arg_max.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(arg_max.value, 1024);
+    }
 
     int64_t name_max = hj_env_get(HJ_CONF_NAME_MAX);
     if(IsValidValue(name_max))
@@ -114,8 +163,19 @@ TEST_F(env, system_limits)
     int64_t path_max = hj_env_get(HJ_CONF_PATH_MAX);
     EXPECT_GT(path_max, 256);
 
-    int64_t open_max = hj_env_get(HJ_CONF_OPEN_MAX);
-    EXPECT_GT(open_max, 16);
+    hj_env_result_t open_files_max = hj_env_query(HJ_CONF_OPEN_FILES_MAX);
+    EXPECT_NE(open_files_max.status, HJ_ENV_STATUS_ERROR);
+    if(open_files_max.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(open_files_max.value, 16);
+    }
+
+    hj_env_result_t stdio_streams_max = hj_env_query(HJ_CONF_STDIO_STREAMS_MAX);
+    EXPECT_NE(stdio_streams_max.status, HJ_ENV_STATUS_ERROR);
+    if(stdio_streams_max.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(stdio_streams_max.value, 16);
+    }
 
     int64_t pipe_buf = hj_env_get(HJ_CONF_PIPE_BUF);
     if(IsValidValue(pipe_buf))
@@ -132,16 +192,55 @@ TEST_F(env, resource_limits)
         EXPECT_GT(file_size_max, 1024 * 1024);
     }
 
-    int64_t stack_size_max = hj_env_get(HJ_CONF_STACK_SIZE_MAX);
-    if(IsValidValue(stack_size_max))
+    hj_env_rlimit_t fsize_rlim = hj_env_rlimit_query(HJ_CONF_FILE_SIZE_MAX);
+    EXPECT_NE(fsize_rlim.status, HJ_ENV_STATUS_ERROR);
+    if(fsize_rlim.status == HJ_ENV_STATUS_OK)
     {
-        EXPECT_GT(stack_size_max, 1024);
+        EXPECT_NE(fsize_rlim.soft_status, HJ_ENV_STATUS_ERROR);
+        EXPECT_NE(fsize_rlim.hard_status, HJ_ENV_STATUS_ERROR);
+        if(fsize_rlim.soft_status == HJ_ENV_STATUS_OK
+           && fsize_rlim.hard_status == HJ_ENV_STATUS_OK)
+        {
+            EXPECT_LE(fsize_rlim.soft_limit, fsize_rlim.hard_limit);
+        }
     }
 
-    int64_t heap_size_max = hj_env_get(HJ_CONF_HEAP_SIZE_MAX);
-    if(IsValidValue(heap_size_max))
+    hj_env_result_t fsize = hj_env_query(HJ_CONF_FILE_SIZE_MAX);
+    EXPECT_NE(fsize.status, HJ_ENV_STATUS_ERROR);
+    if(fsize.status == HJ_ENV_STATUS_OK)
     {
-        EXPECT_GT(heap_size_max, 1024 * 1024);
+        EXPECT_GT(fsize.value, 1024 * 1024);
+    }
+
+    hj_env_result_t proc_stack_limit =
+        hj_env_query(HJ_CONF_PROCESS_STACK_LIMIT);
+    EXPECT_NE(proc_stack_limit.status, HJ_ENV_STATUS_ERROR);
+    if(proc_stack_limit.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(proc_stack_limit.value, 1024);
+    }
+
+    hj_env_result_t thread_stack_size = hj_env_query(HJ_CONF_THREAD_STACK_SIZE);
+    EXPECT_NE(thread_stack_size.status, HJ_ENV_STATUS_ERROR);
+    if(thread_stack_size.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(thread_stack_size.value, 1024);
+    }
+
+    std::thread t([]() {
+        hj_env_result_t worker_stack = hj_env_query(HJ_CONF_THREAD_STACK_SIZE);
+        EXPECT_NE(worker_stack.status, HJ_ENV_STATUS_ERROR);
+        if(worker_stack.status == HJ_ENV_STATUS_OK)
+        {
+            EXPECT_GT(worker_stack.value, 1024);
+        }
+    });
+    t.join();
+
+    int64_t data_limit = hj_env_get(HJ_CONF_PROCESS_DATA_LIMIT);
+    if(IsValidValue(data_limit))
+    {
+        EXPECT_GT(data_limit, 1024 * 1024);
     }
 }
 
@@ -207,8 +306,8 @@ TEST_F(env, invalid_configuration)
 
 TEST_F(env, consistency_check)
 {
-    int64_t cpu_count1 = hj_env_get(HJ_CONF_CPU_COUNT);
-    int64_t cpu_count2 = hj_env_get(HJ_CONF_CPU_COUNT);
+    int64_t cpu_count1 = hj_env_get(HJ_CONF_SYSTEM_CPU_COUNT);
+    int64_t cpu_count2 = hj_env_get(HJ_CONF_SYSTEM_CPU_COUNT);
     EXPECT_EQ(cpu_count1, cpu_count2);
 
     int64_t page_size1 = hj_env_get(HJ_CONF_MEMORY_PAGE_SIZE);
@@ -335,4 +434,48 @@ TEST_F(env, arch_macro_verification)
 #elif defined(__loongarch__)
     EXPECT_STREQ(HJ_ARCH, "loong64");
 #endif
+}
+
+TEST_F(env, pathconf_query)
+{
+    const char *test_path = ".";
+
+    hj_env_result_t name_max =
+        hj_pathconf_query(test_path, HJ_PATHCONF_NAME_MAX);
+    EXPECT_NE(name_max.status, HJ_ENV_STATUS_ERROR);
+    if(name_max.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GE(name_max.value, 14);
+    }
+
+    hj_env_result_t path_max =
+        hj_pathconf_query(test_path, HJ_PATHCONF_PATH_MAX);
+    EXPECT_NE(path_max.status, HJ_ENV_STATUS_ERROR);
+    if(path_max.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GE(path_max.value, 256);
+    }
+
+    hj_env_result_t pipe_buf =
+        hj_pathconf_query(test_path, HJ_PATHCONF_PIPE_BUF);
+    EXPECT_NE(pipe_buf.status, HJ_ENV_STATUS_ERROR);
+    if(pipe_buf.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(pipe_buf.value, 128);
+    }
+
+    hj_env_result_t symloop_max =
+        hj_pathconf_query(test_path, HJ_PATHCONF_SYMLOOP_MAX);
+    EXPECT_NE(symloop_max.status, HJ_ENV_STATUS_ERROR);
+    if(symloop_max.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(symloop_max.value, 0);
+    }
+
+    EXPECT_EQ(hj_pathconf_query(nullptr, HJ_PATHCONF_PATH_MAX).status,
+              HJ_ENV_STATUS_ERROR);
+    EXPECT_EQ(hj_pathconf_query("", HJ_PATHCONF_PATH_MAX).status,
+              HJ_ENV_STATUS_ERROR);
+    EXPECT_EQ(hj_pathconf_query(test_path, HJ_PATHCONF_MAX_COUNT).status,
+              HJ_ENV_STATUS_ERROR);
 }

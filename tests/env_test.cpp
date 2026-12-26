@@ -160,8 +160,12 @@ TEST_F(env, system_limits)
         EXPECT_LE(name_max, 4096);
     }
 
-    int64_t path_max = hj_env_get(HJ_CONF_PATH_MAX);
-    EXPECT_GT(path_max, 256);
+    hj_env_result_t path_max = hj_env_query(HJ_CONF_PATH_MAX);
+    EXPECT_NE(path_max.status, HJ_ENV_STATUS_ERROR);
+    if(path_max.status == HJ_ENV_STATUS_OK)
+    {
+        EXPECT_GT(path_max.value, 256);
+    }
 
     hj_env_result_t open_files_max = hj_env_query(HJ_CONF_OPEN_FILES_MAX);
     EXPECT_NE(open_files_max.status, HJ_ENV_STATUS_ERROR);

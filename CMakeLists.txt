@@ -155,6 +155,7 @@ target_compile_definitions(hj INTERFACE
     $<$<BOOL:${HJ_ENABLE_VECTOR_INDEX}>:HJ_ENABLE_VECTOR_INDEX>
     $<$<BOOL:${HJ_ENABLE_LLAMA}>:HJ_ENABLE_LLAMA>
     $<$<BOOL:${HJ_ENABLE_ASR}>:HJ_ENABLE_ASR>
+    $<$<BOOL:${HJ_ENABLE_CV}>:HJ_ENABLE_CV>
 )
 
 configure_package_config_file(

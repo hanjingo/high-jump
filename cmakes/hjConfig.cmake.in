@@ -411,6 +411,16 @@ if(@HJ_ENABLE_OCR@)
     endif()
 endif()
 
+# cv
+if(@HJ_ENABLE_CV@)
+    find_package(OpenCV CONFIG QUIET)
+    if(OpenCV_FOUND)
+        list(APPEND hj_LIBRARIES ${OpenCV_LIBS})
+
+        target_compile_definitions(hj INTERFACE HJ_ENABLE_CV)
+    endif()
+endif()
+
 # Remove duplicates
 list(REMOVE_DUPLICATES hj_LIBRARIES)
 

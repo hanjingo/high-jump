@@ -156,6 +156,9 @@ else()
     message(WARNING "Neither OpenCL nor CUDA found, GPU features will be disabled.")
 endif()
 
+# opencv support
+find_package(OpenCV REQUIRED)
+
 include_directories(${CMAKE_SOURCE_DIR})
 aux_source_directory(. SRC)
 
@@ -247,6 +250,9 @@ target_link_libraries(${PROJECT_NAME}
 
     # Tesseract OCR
     Tesseract::libtesseract
+
+    # OpenCV
+    ${OpenCV_LIBS}
 )
 
 # for os-specific libraries
